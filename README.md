@@ -1,2 +1,166 @@
-# PhoenixStereo
-True stereo on discord phoenix.
+<div align="center">
+
+# Phoenix Stereo
+
+**True 510 kbps stereo mic audio, a dB volume booster, and a Tokyo Night overlay for Discord Project Phoenix.**
+
+[![Platform](https://img.shields.io/badge/Windows-x64-1f2233?style=flat-square&logo=windows&logoColor=7aa2f7)](#)
+[![Discord Phoenix](https://img.shields.io/badge/Discord%20Phoenix-0.1.0.2208-1f2233?style=flat-square&colorA=1f2233&colorB=7aa2f7)](#)
+[![Codec](https://img.shields.io/badge/Opus-510%20kbps%20Stereo-1f2233?style=flat-square&colorA=1f2233&colorB=bb9af7)](#)
+[![Zero Patch](https://img.shields.io/badge/Disk%20Patching-None-1f2233?style=flat-square&colorA=1f2233&colorB=9ece6a)](#)
+[![Author](https://img.shields.io/badge/by-99f9-1f2233?style=flat-square&logo=github&logoColor=f7768e)](https://github.com/99f9)
+
+</div>
+
+---
+
+Discord Project Phoenix (and Discord Electron) downmixes microphone capture to mono even when you use a stereo interface. **Phoenix Stereo** fixes this at runtime without touching any Discord files - attaches automatically.
+
+### What it does
+- **True 2-channel stereo at 510 kbps** — locks Opus to 510k CBR, CELT-only, 20 kHz fullband, music signal, complexity 10, 24-bit input, and DTX off.
+- **Built-in dB booster (`-12 dB` to `+30 dB`)** — real-time volume boost with soft peak limiting.
+- **Built-in UI** — Shows live L/R meters, collapses, and updates settings live.
+- **Auto run, no console** — installs to `%LocalAppData%\PhoenixStereo` and starts silently with Windows.
+
+> **Tested on:** **Discord Phoenix `0.1.0.2208`** (Windows x64) alongside **[sunbird.tools](https://sunbird.tools)**. Hooks resolve dynamically via AOB signatures, so newer builds can be checked with `phoenix-stereo.exe --verify`.
+
+---
+
+## Install
+
+Download a release (or clone this repo) and run the PowerShell installer:
+
+```powershell
+.\install.ps1
+```
+
+> If PowerShell blocks local scripts, run:
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File .\install.ps1
+> ```
+
+No admin rights needed. The installer copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
+
+To check if it's running or uninstall it later:
+
+```powershell
+.\install.ps1 -Status
+.\install.ps1 -Uninstall
+```
+
+---
+
+## Getting True Stereo (Required Setup)
+
+Phoenix Stereo handles Discord's side automatically, but Windows and Discord's voice filters still need to pass stereo through:
+
+1. **Windows Sound Settings** (`mmsys.cpl` -> **Recording** -> your mic / virtual mixer -> **Properties**)
+   - **Advanced**: pick **2 channel, 24 bit, 48000 Hz** (or 16-bit 48000 Hz)
+   - Turn **Audio Enhancements** off
+2. **Discord Phoenix** (**Settings -> Voice & Video**)
+   - **Input Profile**: `Custom` (or `Studio`)
+   - **Noise Suppression**: `None`
+   - **Echo Cancellation**: `Off`
+   - **Automatic Gain Control**: `Off`
+   - **Automatically Adjust Input Sensitivity**: `Off` *(move the slider all the way left for open stereo/music)*
+   - **Bypass System Audio Input Processing**: `On`
+
+> If you were already in a voice channel when installing, fully close discord.
+
+---
+
+## Overlay Controls
+
+Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the bottom-left of the window.
+
+| Control | What it does |
+|---|---|
+| **Gain buttons / slider** | Boost or cut mic volume (`-12` to `+30 dB`) live |
+| **Double-click slider** | Reset gain back to `0 dB` |
+| **Opus & DSP toggles** | Apply immediately *(toggling Master Stereo requires rejoining VC)* |
+| **Right-click pill** or **`×`** | Hide the overlay |
+| **`Alt + Shift + S`** | Show or hide the overlay anytime |
+
+---
+
+## Troubleshooting
+
+- **Overlay says `DUAL-MONO`** — your mic or Windows input device is running in 1-channel mono. Switch it to 2-channel 48000 Hz in Windows Sound Settings (or route through VoiceMeeter / GoXLR / a stereo interface) and rejoin the call.
+- **Don't see the overlay?** — press `Alt + Shift + S`, or run `.\install.ps1 -Status` to check if the watcher is active.
+- **Need logs?** — check `%LocalAppData%\PhoenixStereo\phoenix_stereo.log`, or run with `--console --verbose`.
+
+---
+
+<details>
+<summary><strong>CLI usage & flags</strong></summary>
+
+Normally `phoenix-stereo.exe` starts silently with no console window. If you want to watch live logs or pass flags from a terminal:
+
+```powershell
+# Stream live status and hook logs in your terminal
+& "$env:LOCALAPPDATA\PhoenixStereo\phoenix-stereo.exe" --console
+
+# Start with +6 dB boost and expanded panel
+& "$env:LOCALAPPDATA\PhoenixStereo\phoenix-stereo.exe" --gain +6 --expanded --console
+
+# Check that all 9 hooks match your Discord Phoenix binary
+& "$env:LOCALAPPDATA\PhoenixStereo\phoenix-stereo.exe" --verify "$env:LOCALAPPDATA\DiscordPhoenix\app\Discord.exe"
+```
+
+| Flag | Description |
+|---|---|
+| `--console` | Attach/open a console and stream live logs |
+| `--once` | Attach to running Discord Phoenix and exit |
+| `--launch <path>` | Launch Discord Phoenix and attach automatically |
+| `--verify <path>` | Offline check of all 9 signatures against a Phoenix binary |
+| `--gain <dB>` | Set initial volume boost (`-12` to `+30`, default `0`) |
+| `--vbr` / `--cbr` | Toggle VBR vs Constant Bitrate |
+| `--no-celt` | Let Opus choose SILK/Hybrid/CELT automatically |
+| `--no-music` | Disable `OPUS_SIGNAL_MUSIC` |
+| `--no-fullband` | Disable forced 20 kHz fullband |
+| `--allow-dtx` | Allow Opus DTX |
+| `--complexity <0-10>` | Opus encoder complexity (default `10`) |
+| `--lsb-depth <8-24>` | Input bit-depth hint (default `24`) |
+| `--no-apm-guard` | Disable automatic dual-mono recovery |
+| `--no-ui` / `--expanded` | Disable overlay or start it expanded |
+| `--verbose` | Log periodic PCM/Opus stereo stats |
+| `--reset-config` | Reset `phoenix_stereo.ini` to defaults |
+
+</details>
+
+<details>
+<summary><strong>How it works under the hood</strong></summary>
+
+Discord Project Phoenix uses a native Rust media engine (`libdiscord/media_engine`) linked with `libopus 1.5.2`. Instead of patching binaries on disk, `phoenix_stereo_hook.dll` scans `.text` in memory for 9 unique x64 AOB signatures and installs inline trampoline hooks:
+
+1. `AudioDeviceManager::open_device` & `reopen_device` — switches `capture_format.channels` from `1` to `2` so WASAPI capture stops downmixing stereo devices.
+2. `VoiceProcessingStage::configure` — sets `multi_channel_capture = true` so APM doesn't collapse channels to mono.
+3. `AudioProcessing::process_capture` — stereo guard that preserves L/R separation if a DSP stage downmixes the frame.
+4. `Conn::set_codecs` & `OpusEncoder::new` — enables `stereo_send` and 2-channel `OPUS_APPLICATION_AUDIO`.
+5. `opus_encoder_create` & `opus_encoder_ctl` — locks Opus to 510 kbps CBR, CELT-only, Music signal, 20 kHz fullband, complexity 10, 24-bit depth, and DTX off, preventing runtime downgrades.
+6. `opus_encode_float` — runs the lock-free dB booster + soft limiter, applies live UI changes mid-call, and feeds the L/R level meters.
+
+</details>
+
+<details>
+<summary><strong>Building from source</strong></summary>
+
+Requires Windows x64 and the [Rust toolchain](https://rustup.rs). Zero external crates are used.
+
+```powershell
+cargo test --workspace
+cargo build --release --workspace
+```
+
+Binaries are written to `target/release/`:
+- `phoenix-stereo.exe`
+- `phoenix_stereo_hook.dll`
+
+</details>
+
+---
+
+<div align="center">
+Made by <a href="https://github.com/99f9"><strong>99f9</strong></a><br>
+<sub>Vibe coded: yes</sub>
+</div>

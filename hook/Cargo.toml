@@ -1,0 +1,11 @@
+[package]
+name = "phoenix-stereo-hook"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "phoenix_stereo_hook"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+phoenix-stereo-shared = { path = "../shared" }
