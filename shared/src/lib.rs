@@ -1,4 +1,6 @@
-//! Shared configuration, Opus ctl constants, and AOB signatures for Discord Phoenix Stereo.
+//! Shared configuration, Opus ctl constants, AOB signatures, and GitHub update checker for Discord Phoenix Stereo.
+
+pub mod updater;
 
 /// Standard libopus 1.5.2 encoder CTL request IDs (verified in discord_media.exe).
 pub mod opus {

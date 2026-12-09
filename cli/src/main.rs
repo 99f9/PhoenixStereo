@@ -20,7 +20,9 @@ use std::thread;
 use std::time::Duration;
 
 use phoenix_stereo_shared::{
-    opus, parse_pe64_text, scan_aob, sigs, StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+    opus, parse_pe64_text, scan_aob, sigs,
+    updater::{self, UpdateCheckResult},
+    StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
 };
 use win32::*;
 
@@ -96,6 +98,7 @@ struct Args {
     silent_mode: bool,
     launch_path: Option<PathBuf>,
     verify_path: Option<PathBuf>,
+    check_update: bool,
     show_help: bool,
 }
 
@@ -119,7 +122,7 @@ fn attach_cli_console(alloc_if_missing: bool) -> bool {
 
 fn print_help() {
     println!(
-        "Discord Phoenix Stereo Enabler v1.0.0 — by 99f9 (https://github.com/99f9)\n\
+        "Discord Phoenix Stereo Enabler v{} — by 99f9 (https://github.com/99f9/PhoenixStereo)\n\
          True 2-channel 510 kbps stereo microphone, built-in dB volume booster, and Tokyo-Night\n\
          docked overlay UI for Discord Phoenix (zero disk patching, silent auto-start).\n\n\
          USAGE:\n\
@@ -130,7 +133,8 @@ fn print_help() {
            --silent            Force silent background mode (no console output)\n\
            --once              Attach to currently running target process(es) and exit\n\
            --launch <PATH>     Launch Discord Phoenix from <PATH> and attach automatically\n\
-           --verify <PATH>     Offline dry-run: verify all 9 AOB signatures against a PE binary\n\n\
+           --verify <PATH>     Offline dry-run: verify all 9 AOB signatures against a PE binary\n\
+           --check-update      Check GitHub (99f9/PhoenixStereo) for a newer release\n\n\
          AUDIO OPTIONS:\n\
            --gain <dB>         Built-in mic volume boost/cut in dB (-12..=+30, default: 0)\n\
            --vbr               Keep Opus VBR instead of forcing CBR\n\
@@ -155,7 +159,8 @@ fn print_help() {
            Drag header/pill    Move overlay anywhere inside Discord Phoenix (auto-saved)\n\
            Double-click slider Reset volume boost to 0 dB\n\
            Alt+Shift+S         Hide / show overlay completely\n\
-           Right-click pill    Hide overlay completely"
+           Right-click pill    Hide overlay completely",
+        updater::APP_VERSION
     );
 }
 
@@ -170,6 +175,7 @@ fn parse_args() -> Result<Args, String> {
         silent_mode: false,
         launch_path: None,
         verify_path: None,
+        check_update: false,
         show_help: false,
     };
 
@@ -177,6 +183,7 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => args.show_help = true,
+            "--check-update" => args.check_update = true,
             "--console" | "--cli" => args.console_mode = true,
             "--silent" | "--background" | "--autostart" => args.silent_mode = true,
             "--vbr" => args.overrides.cbr = Some(false),
@@ -611,6 +618,35 @@ fn main() {
         return;
     }
 
+    if args.check_update {
+        attach_cli_console(false);
+        println!(
+            "Checking {} for updates (installed: v{})...",
+            updater::GITHUB_REPO_URL,
+            updater::APP_VERSION
+        );
+        match updater::check_for_update() {
+            UpdateCheckResult::UpdateAvailable(info) => {
+                println!(
+                    "UPDATE AVAILABLE: {} -> {}",
+                    info.current_version, info.latest_version
+                );
+                println!("Release page: {}", info.release_url);
+            }
+            UpdateCheckResult::UpToDate => {
+                println!("Up to date (v{}).", updater::APP_VERSION);
+            }
+            UpdateCheckResult::NoReleaseYet => {
+                println!("No published release found yet on GitHub.");
+            }
+            UpdateCheckResult::Error(e) => {
+                eprintln!("Update check failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Some(ref bin) = args.verify_path {
         attach_cli_console(false);
         if let Err(e) = verify_binary(bin) {
@@ -725,8 +761,8 @@ fn main() {
         };
 
         println!("============================================================");
-        println!(" Discord Phoenix Stereo Enabler v1.0.0");
-        println!(" Credits: 99f9 (https://github.com/99f9)");
+        println!(" Discord Phoenix Stereo Enabler v{}", updater::APP_VERSION);
+        println!(" Credits: 99f9 (https://github.com/99f9/PhoenixStereo)");
         println!("============================================================");
         println!("  Target process : {target_desc}");
         println!("  Hook DLL       : {}", dll_path.display());

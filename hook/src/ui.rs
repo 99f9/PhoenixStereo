@@ -10,7 +10,9 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use phoenix_stereo_shared::{StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB};
+use phoenix_stereo_shared::{
+    updater::UpdateInfo, StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+};
 
 use crate::win32::*;
 
@@ -126,10 +128,15 @@ enum HitZone {
     GainSlider,
     Toggle(usize),
     CreditsLink,
+    UpdateOpenBtn,
+    UpdateDismissBtn,
+    UpdateHeaderPill,
 }
 
 struct Fonts {
     title: HFONT,
+    hero: HFONT,
+    ver: HFONT,
     bold: HFONT,
     bold_underline: HFONT,
     reg: HFONT,
@@ -165,6 +172,8 @@ impl Fonts {
         };
         Self {
             title: mk(14, FW_BOLD, 0, "Segoe UI"),
+            hero: mk(17, FW_BOLD, 0, "Segoe UI"),
+            ver: mk(18, FW_BOLD, 0, "Consolas"),
             bold: mk(12, FW_SEMIBOLD, 0, "Segoe UI"),
             bold_underline: mk(12, FW_SEMIBOLD, 1, "Segoe UI"),
             reg: mk(12, FW_NORMAL, 0, "Segoe UI"),
@@ -178,6 +187,8 @@ impl Fonts {
     unsafe fn destroy(&mut self) {
         for f in [
             self.title,
+            self.hero,
+            self.ver,
             self.bold,
             self.bold_underline,
             self.reg,
@@ -216,14 +227,22 @@ struct UiState {
     last_active: bool,
     last_true_stereo: bool,
     last_frame_bytes: u32,
+    update_info: Option<UpdateInfo>,
+    update_screen: bool,
+    update_dismissed: bool,
     fonts: Fonts,
 }
 
 impl UiState {
     unsafe fn new(hwnd: HWND) -> Self {
         let dpi = unsafe { get_system_dpi() };
-        let cfg = crate::get_config();
+        let mut cfg = crate::get_config();
         let fonts = unsafe { Fonts::create(dpi) };
+        let update_info = crate::available_update();
+        let update_screen = update_info.is_some();
+        if update_screen {
+            cfg.ui_minimized = false;
+        }
         Self {
             hwnd,
             owner: core::ptr::null_mut(),
@@ -247,6 +266,9 @@ impl UiState {
             last_active: false,
             last_true_stereo: false,
             last_frame_bytes: 0,
+            update_info,
+            update_screen,
+            update_dismissed: false,
             fonts,
         }
     }
@@ -288,8 +310,26 @@ impl UiState {
         if in_rect(lx, ly, 286, 9, 310, 33) {
             return HitZone::BtnHide;
         }
+        // When on main screen after dismissing update, clicking the header UPDATE pill re-opens the update screen
+        if !self.update_screen && self.update_info.is_some() && in_rect(lx, ly, 156, 11, 248, 30) {
+            return HitZone::UpdateHeaderPill;
+        }
         if in_rect(lx, ly, 0, 0, PANEL_W, 40) {
             return HitZone::HeaderDrag;
+        }
+
+        // First-screen UPDATE AVAILABLE hit targets
+        if self.update_screen && self.update_info.is_some() {
+            if in_rect(lx, ly, 22, 282, 298, 326) {
+                return HitZone::UpdateOpenBtn;
+            }
+            if in_rect(lx, ly, 22, 336, 298, 374) {
+                return HitZone::UpdateDismissBtn;
+            }
+            if in_rect(lx, ly, 64, 430, 256, 448) {
+                return HitZone::CreditsLink;
+            }
+            return HitZone::None;
         }
 
         if in_rect(lx, ly, 12, 116, 308, 154) {
@@ -438,6 +478,22 @@ impl UiState {
     }
 
     unsafe fn update_telemetry(&mut self) {
+        // Pick up async GitHub update result as soon as it arrives and show the UPDATE AVAILABLE first screen once.
+        if self.update_info.is_none() {
+            if let Some(info) = crate::available_update() {
+                self.update_info = Some(info);
+                if !self.update_dismissed {
+                    self.update_screen = true;
+                    if self.cfg.ui_minimized && !self.user_hidden {
+                        self.cfg.ui_minimized = false;
+                        unsafe { self.sync_with_owner(true) };
+                    } else if self.shown {
+                        unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                    }
+                }
+            }
+        }
+
         if !self.shown {
             return;
         }
@@ -540,19 +596,26 @@ impl UiState {
                 self.commit_config();
                 unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
             }
-            HitZone::CreditsLink => {
-                let verb = wide_z("open");
-                let url = wide_z("https://github.com/99f9");
-                unsafe {
-                    ShellExecuteW(
-                        core::ptr::null_mut(),
-                        verb.as_ptr(),
-                        url.as_ptr(),
-                        core::ptr::null(),
-                        core::ptr::null(),
-                        SW_SHOWNORMAL,
-                    );
+            HitZone::UpdateOpenBtn => {
+                if let Some(ref info) = self.update_info {
+                    open_url_in_browser(&info.release_url);
                 }
+            }
+            HitZone::UpdateDismissBtn => {
+                self.update_screen = false;
+                self.update_dismissed = true;
+                self.hover = HitZone::None;
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::UpdateHeaderPill => {
+                if self.update_info.is_some() {
+                    self.update_screen = true;
+                    self.hover = HitZone::None;
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::CreditsLink => {
+                open_url_in_browser("https://github.com/99f9");
             }
             _ => {}
         }
@@ -575,6 +638,8 @@ impl UiState {
 
         if self.cfg.ui_minimized {
             unsafe { self.paint_pill(mem_dc, w, h) };
+        } else if self.update_screen && self.update_info.is_some() {
+            unsafe { self.paint_update_screen(mem_dc, w, h) };
         } else {
             unsafe { self.paint_panel(mem_dc, w, h) };
         }
@@ -601,7 +666,9 @@ impl UiState {
 
     unsafe fn paint_pill(&self, dc: HDC, w: i32, h: i32) {
         let hovered = self.hover == HitZone::PillBody;
-        let (dot_col, _) = self.status_info();
+        let has_update = self.update_info.is_some() && !self.update_dismissed;
+        let (base_dot, _) = self.status_info();
+        let dot_col = if has_update { COL_ROSE } else { base_dot };
 
         unsafe {
             fill_rect(dc, 0, 0, w, h, if hovered { COL_HOVER } else { COL_SURFACE });
@@ -609,7 +676,14 @@ impl UiState {
             fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
             fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
             fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
-            stroke_rect(dc, 0, 0, w - 1, h - 1, if hovered { COL_SKY } else { COL_BORDER });
+            let border = if hovered {
+                COL_SKY
+            } else if has_update {
+                COL_ROSE
+            } else {
+                COL_BORDER
+            };
+            stroke_rect(dc, 0, 0, w - 1, h - 1, border);
         }
 
         let dot_d = self.s(7);
@@ -617,7 +691,9 @@ impl UiState {
         let dot_y = (h - dot_d) / 2;
         unsafe { fill_circle(dc, dot_x, dot_y, dot_d, dot_col) };
 
-        let label = if !self.cfg.enabled {
+        let label = if let Some(ref info) = self.update_info.as_ref().filter(|_| !self.update_dismissed) {
+            format!("UPDATE · {}", info.latest_version)
+        } else if !self.cfg.enabled {
             "STEREO · OFF".to_string()
         } else if self.cfg.gain_db != 0 {
             format!("STEREO · {:+}dB", self.cfg.gain_db)
@@ -633,7 +709,13 @@ impl UiState {
                 self.s(130),
                 h,
                 self.fonts.bold,
-                if self.cfg.enabled { COL_BRIGHT } else { COL_MUTED },
+                if has_update {
+                    COL_ROSE
+                } else if self.cfg.enabled {
+                    COL_BRIGHT
+                } else {
+                    COL_MUTED
+                },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -656,6 +738,300 @@ impl UiState {
                 h,
                 self.fonts.bold,
                 if hovered { COL_BRIGHT } else { COL_MUTED },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
+    unsafe fn paint_update_screen(&self, dc: HDC, w: i32, h: i32) {
+        let Some(ref info) = self.update_info else {
+            return;
+        };
+
+        // Frame & Tokyo Night header
+        unsafe {
+            fill_rect(dc, 0, 0, w, h, COL_BG);
+            fill_rect(dc, 0, 0, w, self.s(40), COL_SURFACE);
+            fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
+            fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
+            fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
+            fill_rect(dc, 0, self.s(39), w, self.s(40), COL_BORDER);
+            stroke_rect(dc, 0, 0, w - 1, h - 1, COL_BORDER);
+
+            fill_circle(dc, self.s(14), self.s(17), self.s(7), COL_ROSE);
+            draw_text(
+                dc,
+                "Phoenix Stereo",
+                self.s(28),
+                self.s(2),
+                self.s(154),
+                self.s(40),
+                self.fonts.title,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            fill_round_rect(
+                dc,
+                self.s(156),
+                self.s(11),
+                self.s(248),
+                self.s(30),
+                self.s(6),
+                COL_INSET,
+                COL_ROSE,
+            );
+            draw_text(
+                dc,
+                "NEW UPDATE",
+                self.s(156),
+                self.s(11),
+                self.s(248),
+                self.s(30),
+                self.fonts.tiny,
+                COL_ROSE,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let min_bg = if self.hover == HitZone::BtnMinimize { COL_HOVER } else { COL_SURFACE };
+            let hide_bg = if self.hover == HitZone::BtnHide { COL_ROSE } else { COL_SURFACE };
+            fill_round_rect(dc, self.s(258), self.s(9), self.s(282), self.s(33), self.s(6), min_bg, min_bg);
+            draw_text(dc, "─", self.s(258), self.s(9), self.s(282), self.s(33), self.fonts.bold, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            fill_round_rect(dc, self.s(286), self.s(9), self.s(310), self.s(33), self.s(6), hide_bg, hide_bg);
+            draw_text(dc, "×", self.s(286), self.s(8), self.s(310), self.s(33), self.fonts.title, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        // --- Hero Update Badge & Title (y = 58..162) ---
+        unsafe {
+            // Circular upward-arrow emblem
+            fill_round_rect(
+                dc,
+                self.s(136),
+                self.s(58),
+                self.s(184),
+                self.s(106),
+                self.s(24),
+                COL_SURFACE,
+                COL_PURPLE,
+            );
+            draw_text(
+                dc,
+                "↑",
+                self.s(136),
+                self.s(56),
+                self.s(184),
+                self.s(106),
+                self.fonts.ver,
+                COL_SKY,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            draw_text(
+                dc,
+                "UPDATE AVAILABLE",
+                self.s(16),
+                self.s(114),
+                self.s(304),
+                self.s(138),
+                self.fonts.hero,
+                COL_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "github.com/99f9/PhoenixStereo",
+                self.s(16),
+                self.s(138),
+                self.s(304),
+                self.s(158),
+                self.fonts.small,
+                COL_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // --- Version Comparison Card: Old vs New (y = 170..264) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(22),
+                self.s(170),
+                self.s(298),
+                self.s(264),
+                self.s(10),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+
+            // Old (current) version box
+            fill_round_rect(
+                dc,
+                self.s(34),
+                self.s(184),
+                self.s(140),
+                self.s(250),
+                self.s(8),
+                COL_INSET,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "INSTALLED",
+                self.s(34),
+                self.s(190),
+                self.s(140),
+                self.s(208),
+                self.fonts.mono_tiny,
+                COL_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                &info.current_version,
+                self.s(34),
+                self.s(208),
+                self.s(140),
+                self.s(244),
+                self.fonts.ver,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Center arrow
+            draw_text(
+                dc,
+                "→",
+                self.s(140),
+                self.s(184),
+                self.s(180),
+                self.s(250),
+                self.fonts.hero,
+                COL_SKY,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // New (latest) version box
+            fill_round_rect(
+                dc,
+                self.s(180),
+                self.s(184),
+                self.s(286),
+                self.s(250),
+                self.s(8),
+                COL_INSET,
+                COL_LIME,
+            );
+            draw_text(
+                dc,
+                "LATEST",
+                self.s(180),
+                self.s(190),
+                self.s(286),
+                self.s(208),
+                self.fonts.mono_tiny,
+                COL_LIME,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                &info.latest_version,
+                self.s(180),
+                self.s(208),
+                self.s(286),
+                self.s(244),
+                self.fonts.ver,
+                COL_LIME,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // --- Primary CTA Button: Open Release on GitHub (y = 282..326) ---
+        let open_hov = self.hover == HitZone::UpdateOpenBtn;
+        let open_bg = if open_hov { COL_PURPLE } else { COL_SKY };
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(22),
+                self.s(282),
+                self.s(298),
+                self.s(326),
+                self.s(8),
+                open_bg,
+                open_bg,
+            );
+            draw_text(
+                dc,
+                "Open Release on GitHub  ↗",
+                self.s(22),
+                self.s(282),
+                self.s(298),
+                self.s(326),
+                self.fonts.title,
+                COL_BG,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // --- Secondary Button: Continue to App (y = 336..374) ---
+        let dis_hov = self.hover == HitZone::UpdateDismissBtn;
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(22),
+                self.s(336),
+                self.s(298),
+                self.s(374),
+                self.s(8),
+                if dis_hov { COL_HOVER } else { COL_SURFACE },
+                if dis_hov { COL_SKY } else { COL_BORDER },
+            );
+            draw_text(
+                dc,
+                "Continue to Phoenix Stereo",
+                self.s(22),
+                self.s(336),
+                self.s(298),
+                self.s(374),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            draw_text(
+                dc,
+                "Run update.ps1 or download the release zip to update",
+                self.s(16),
+                self.s(386),
+                self.s(304),
+                self.s(404),
+                self.fonts.small,
+                COL_SUBTLE,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // --- Clickable Credits & Hint Footer (y = 430..464) ---
+        let link_hovered = self.hover == HitZone::CreditsLink;
+        unsafe {
+            draw_text(
+                dc,
+                "by 99f9 · github.com/99f9",
+                self.s(12),
+                self.s(430),
+                self.s(308),
+                self.s(448),
+                if link_hovered { self.fonts.bold_underline } else { self.fonts.bold },
+                if link_hovered { COL_ROSE } else { COL_PURPLE },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "510k Stereo · Alt+Shift+S hide/show · Drag header",
+                self.s(12),
+                self.s(447),
+                self.s(308),
+                self.s(463),
+                self.fonts.small,
+                COL_SUBTLE,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -689,6 +1065,17 @@ impl UiState {
                 COL_BRIGHT,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            let (pill_col, pill_bg, pill_txt) = if let Some(ref info) = self.update_info {
+                let hov_pill = self.hover == HitZone::UpdateHeaderPill;
+                (
+                    if hov_pill { COL_BG } else { COL_ROSE },
+                    if hov_pill { COL_ROSE } else { COL_INSET },
+                    format!("↑ {}", info.latest_version),
+                )
+            } else {
+                (dot_col, COL_INSET, badge_txt.to_string())
+            };
+            let pill_border = if self.update_info.is_some() { COL_ROSE } else { dot_col };
             fill_round_rect(
                 dc,
                 self.s(156),
@@ -696,18 +1083,18 @@ impl UiState {
                 self.s(248),
                 self.s(30),
                 self.s(6),
-                COL_INSET,
-                dot_col,
+                pill_bg,
+                pill_border,
             );
             draw_text(
                 dc,
-                badge_txt,
+                &pill_txt,
                 self.s(156),
                 self.s(11),
                 self.s(248),
                 self.s(30),
                 self.fonts.tiny,
-                dot_col,
+                pill_col,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
@@ -1281,6 +1668,21 @@ fn in_rect(x: i32, y: i32, l: i32, t: i32, r: i32, b: i32) -> bool {
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+fn open_url_in_browser(url: &str) {
+    let verb = wide_z("open");
+    let target = wide_z(url);
+    unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 unsafe fn fill_rect(dc: HDC, l: i32, t: i32, r: i32, b: i32, color: COLORREF) {

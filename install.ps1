@@ -243,6 +243,14 @@ try {
 }
 Write-Ok "Installed to $InstallDir"
 
+$srcUpdater = Join-Path $ScriptDir "update.ps1"
+if (Test-Path $srcUpdater) {
+    $destUpdater = Join-Path $InstallDir "update.ps1"
+    if ($srcUpdater -ne $destUpdater) {
+        Copy-Item -Path $srcUpdater -Destination $destUpdater -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # 4. Register silent auto-start with Windows
 if (-not $NoAutoStart) {
     Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value "`"$destExe`""

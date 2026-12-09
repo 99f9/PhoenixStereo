@@ -25,7 +25,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use phoenix_stereo_shared::{opus, parse_pe64_text, scan_aob, sigs, Signature, StereoConfig};
+use phoenix_stereo_shared::{
+    opus, parse_pe64_text, scan_aob, sigs,
+    updater::{self, UpdateCheckResult, UpdateInfo},
+    Signature, StereoConfig,
+};
 use trampoline::InlineHook;
 use win32::*;
 
@@ -88,6 +92,8 @@ static INSTALLED_HOOKS: OnceLock<Mutex<Vec<InlineHook>>> = OnceLock::new();
 static DLL_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 static CONFIG_CACHE: OnceLock<Mutex<StereoConfig>> = OnceLock::new();
+static UPDATE_INFO: OnceLock<UpdateInfo> = OnceLock::new();
+static UPDATE_READY: AtomicBool = AtomicBool::new(false);
 
 // Lock-free tracker of stereo (2-channel) OpusEncoder* pointers so ctl overrides
 // never touch unrelated 1-channel encoders (e.g., voice-message / clip recorders).
@@ -225,6 +231,40 @@ pub(crate) fn update_config(cfg: StereoConfig) {
             cfg.apm_stereo_guard
         ));
     }
+}
+
+pub(crate) fn available_update() -> Option<UpdateInfo> {
+    if UPDATE_READY.load(Ordering::Acquire) {
+        UPDATE_INFO.get().cloned()
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
+    match updater::check_for_update() {
+        UpdateCheckResult::UpdateAvailable(info) => {
+            log_line(&format!(
+                "Update available: {} -> {} ({})",
+                info.current_version, info.latest_version, info.release_url
+            ));
+            let _ = UPDATE_INFO.set(info);
+            UPDATE_READY.store(true, Ordering::Release);
+        }
+        UpdateCheckResult::UpToDate => {
+            log_line(&format!(
+                "Update check: up to date (v{})",
+                updater::APP_VERSION
+            ));
+        }
+        UpdateCheckResult::NoReleaseYet => {
+            log_line("Update check: no published GitHub release found yet.");
+        }
+        UpdateCheckResult::Error(e) => {
+            log_line(&format!("Update check skipped: {e}"));
+        }
+    }
+    0
 }
 
 pub(crate) fn read_telemetry() -> ui::TelemetrySnapshot {
@@ -869,6 +909,21 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     if cfg.ui_enabled {
         ui::start_ui_thread(hmod);
         log_line("Overlay UI active (click pill to expand, Alt+Shift+S to hide/show).");
+    }
+
+    // Check GitHub (99f9/PhoenixStereo) asynchronously so startup never blocks.
+    unsafe {
+        let h_upd = CreateThread(
+            core::ptr::null_mut(),
+            0,
+            update_check_thread,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        if !h_upd.is_null() {
+            CloseHandle(h_upd);
+        }
     }
 
     log_line(&format!(
