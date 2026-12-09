@@ -19,7 +19,7 @@ Discord Project Phoenix (and Discord Electron) downmixes microphone capture to m
 ### What it does
 - **True 2-channel stereo at 510 kbps** — locks Opus to 510k CBR, CELT-only, 20 kHz fullband, music signal, complexity 10, 24-bit input, and DTX off.
 - **Built-in dB booster (`-12 dB` to `+30 dB`)** — real-time volume boost with soft peak limiting.
-- **Built-in UI** — Shows live L/R meters, collapses, and updates settings live.
+- **Built-in UI** — Shows live L/R meters, collapses, updates settings live, and checks [GitHub releases](https://github.com/99f9/PhoenixStereo/releases) for updates on startup.
 - **Auto run, no console** — installs to `%LocalAppData%\PhoenixStereo` and starts silently with Windows.
 
 > **Tested on:** **Discord Phoenix `0.1.0.2208`** (Windows x64) alongside **[sunbird.tools](https://sunbird.tools)**. Hooks resolve dynamically via AOB signatures, so newer builds can be checked with `phoenix-stereo.exe --verify`.
@@ -41,9 +41,12 @@ Download a release (or clone this repo) and run the PowerShell installer:
 
 No admin rights needed. The installer copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
 
-To check if it's running or uninstall it later:
+To update to the latest GitHub release (preserving your settings), check status, or uninstall:
 
 ```powershell
+# Update from github.com/99f9/PhoenixStereo (or run from %LocalAppData%\PhoenixStereo\update.ps1)
+.\update.ps1
+
 .\install.ps1 -Status
 .\install.ps1 -Uninstall
 ```
@@ -113,6 +116,7 @@ Normally `phoenix-stereo.exe` starts silently with no console window. If you wan
 | `--once` | Attach to running Discord Phoenix and exit |
 | `--launch <path>` | Launch Discord Phoenix and attach automatically |
 | `--verify <path>` | Offline check of all 9 signatures against a Phoenix binary |
+| `--check-update` | Check `github.com/99f9/PhoenixStereo` for a newer release |
 | `--gain <dB>` | Set initial volume boost (`-12` to `+30`, default `0`) |
 | `--vbr` / `--cbr` | Toggle VBR vs Constant Bitrate |
 | `--no-celt` | Let Opus choose SILK/Hybrid/CELT automatically |
