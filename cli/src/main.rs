@@ -20,9 +20,9 @@ use std::thread;
 use std::time::Duration;
 
 use phoenix_stereo_shared::{
-    opus, parse_pe64_text, scan_aob, sigs,
+    calc_stolen_len, opus, parse_pe64_text, resolve_stereo_hooks,
     updater::{self, UpdateCheckResult},
-    StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+    ResolvedStereo, StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
 };
 use win32::*;
 
@@ -133,7 +133,7 @@ fn print_help() {
            --silent            Force silent background mode (no console output)\n\
            --once              Attach to currently running target process(es) and exit\n\
            --launch <PATH>     Launch Discord Phoenix from <PATH> and attach automatically\n\
-           --verify <PATH>     Offline dry-run: verify all 9 AOB signatures against a PE binary\n\
+           --verify <PATH>     Offline dry-run: verify all 9 hooks against Discord.exe / discord_media_core.dll\n\
            --check-update      Check GitHub (99f9/PhoenixStereo) for a newer release\n\n\
          AUDIO OPTIONS:\n\
            --gain <dB>         Built-in mic volume boost/cut in dB (-12..=+30, default: 0)\n\
@@ -150,8 +150,8 @@ fn print_help() {
            --expanded          Start the overlay UI expanded instead of minimized pill\n\
            --verbose           Log periodic per-frame PCM/Opus stereo diagnostics\n\
            --reset-config      Reset phoenix_stereo.ini to defaults before applying flags\n\
-           --in-process        Only target Phoenix `Discord.exe` (skip `discord_media.exe`)\n\
-           --oop               Only target `discord_media.exe` (skip Phoenix `Discord.exe`)\n\
+           --in-process        Only target Phoenix Discord/PTB/Canary (skip `discord_media.exe`)\n\
+           --oop               Only target `discord_media.exe` (skip Phoenix main process)\n\
            --pid <PID>         Attach directly to a specific process ID\n\
            -h, --help          Show this help message\n\n\
          IN-APP UI SHORTCUTS:\n\
@@ -258,7 +258,7 @@ fn parse_args() -> Result<Args, String> {
                 let val = it
                     .next()
                     .ok_or_else(|| {
-                        "--verify requires a path to discord_media.exe or Discord.exe".to_string()
+                        "--verify requires a path to Discord.exe, discord_media_core.dll, or discord_media.exe".to_string()
                     })?;
                 args.verify_path = Some(PathBuf::from(val));
             }
@@ -269,8 +269,30 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn verify_binary(path: &Path) -> Result<(), String> {
-    println!("Verifying PE binary: {}", path.display());
-    let data = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    // On Official Discord Phoenix 2.0, the audio engine moved from Discord.exe into sibling `discord_media_core.dll`.
+    let effective_path = if let Some(parent) = path.parent() {
+        let is_media_core = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("discord_media_core.dll"))
+            .unwrap_or(false);
+        let sibling_mc = parent.join("discord_media_core.dll");
+        if !is_media_core && sibling_mc.is_file() {
+            println!(
+                "Detected Discord Phoenix 2.0 layout -> scanning sibling {}",
+                sibling_mc.display()
+            );
+            sibling_mc
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    println!("Verifying PE binary: {}", effective_path.display());
+    let data = fs::read(&effective_path)
+        .map_err(|e| format!("failed to read {}: {e}", effective_path.display()))?;
     let header_len = data.len().min(4096);
     let text = parse_pe64_text(&data[..header_len])
         .ok_or_else(|| "not a valid PE32+ (x64) binary with a .text section".to_string())?;
@@ -289,40 +311,45 @@ fn verify_binary(path: &Path) -> Result<(), String> {
         text_bytes.len() as f64 / (1024.0 * 1024.0)
     );
 
+    let resolved = resolve_stereo_hooks(text_bytes, text.rva);
+    println!(
+        "  Auto-extracted capture_format offsets: sample_rate=+{:#x}, channels=+{:#x}",
+        resolved.capture_sr_off, resolved.capture_ch_off
+    );
+
     let mut all_ok = true;
-    for sig in sigs::ALL {
-        let hits = scan_aob(text_bytes, sig.pattern);
-        if hits.len() == 1 {
-            let rva = text.rva + hits[0];
+    for (name, rva_opt) in resolved.entries() {
+        if let Some(rva) = rva_opt {
+            let off = rva - text.rva;
             let va = text.image_base + rva as u64;
-            let prologue: Vec<String> = text_bytes[hits[0]..hits[0] + sig.stolen_len]
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect();
-            println!(
-                "  [OK]   {:31} -> rva={rva:#010x} (va={va:#x}), stolen={}B [{}]",
-                sig.name,
-                sig.stolen_len,
-                prologue.join(" ")
-            );
+            let slice = &text_bytes[off..(off + 32).min(text_bytes.len())];
+            if let Some(stolen_len) = calc_stolen_len(slice) {
+                let prologue: Vec<String> = slice[..stolen_len]
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect();
+                println!(
+                    "  [OK]   {name:32} -> rva={rva:#010x} (va={va:#x}), stolen={stolen_len}B [{}]",
+                    prologue.join(" ")
+                );
+            } else {
+                all_ok = false;
+                println!("  [FAIL] {name:32} -> rva={rva:#010x} has unsupported prologue");
+            }
         } else {
             all_ok = false;
-            println!(
-                "  [FAIL] {:31} -> matched {} time(s) (expected 1)",
-                sig.name,
-                hits.len()
-            );
+            println!("  [FAIL] {name:32} -> not uniquely resolved");
         }
     }
 
     if all_ok {
         println!(
             "Verification PASSED: all {} hooks resolved uniquely.",
-            sigs::ALL.len()
+            ResolvedStereo::TOTAL_HOOKS
         );
         Ok(())
     } else {
-        Err("one or more AOB signatures did not uniquely match this binary".to_string())
+        Err("one or more stereo hooks did not uniquely resolve on this binary".to_string())
     }
 }
 
@@ -368,12 +395,20 @@ fn get_process_path(pid: u32) -> Option<PathBuf> {
 }
 
 /// Returns true if `exe_path` belongs to a Discord Phoenix installation (never Electron Discord).
+/// Supports Official Discord Phoenix 2.0 (Stable, PTB, Canary) and Legacy Beta builds.
 fn is_phoenix_discord_exe(exe_path: &Path) -> bool {
     let Some(dir) = exe_path.parent() else {
         return false;
     };
-    dir.join("Discord Phoenix Crash Handler.exe").is_file()
+    dir.join("discord_media_core.dll").is_file()
+        || dir.join("Discord Phoenix Crash Handler.exe").is_file()
         || dir.join("discord_media.exe").is_file()
+}
+
+fn is_discord_client_exe_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Discord.exe")
+        || name.eq_ignore_ascii_case("DiscordPTB.exe")
+        || name.eq_ignore_ascii_case("DiscordCanary.exe")
 }
 
 struct TargetProcess {
@@ -417,12 +452,12 @@ fn find_phoenix_targets(args: &Args) -> Vec<TargetProcess> {
                     pid,
                     label: "discord_media.exe (out-of-process)".to_string(),
                 });
-            } else if !args.oop_only && name.eq_ignore_ascii_case("Discord.exe") {
+            } else if !args.oop_only && is_discord_client_exe_name(&name) {
                 if let Some(path) = get_process_path(pid) {
                     if is_phoenix_discord_exe(&path) {
                         targets.push(TargetProcess {
                             pid,
-                            label: format!("Discord.exe (Phoenix: {})", path.display()),
+                            label: format!("{name} (Phoenix: {})", path.display()),
                         });
                     }
                 }
@@ -746,9 +781,9 @@ fn main() {
     } else if args.oop_only {
         "discord_media.exe (out-of-process only)".to_string()
     } else if args.in_process_only {
-        "Discord Phoenix Discord.exe (in-process only)".to_string()
+        "Discord Phoenix (Stable/PTB/Canary)".to_string()
     } else {
-        "auto (Discord Phoenix Discord.exe + discord_media.exe)".to_string()
+        "auto (Discord Phoenix Stable/PTB/Canary + discord_media.exe)".to_string()
     };
 
     if cli_output {

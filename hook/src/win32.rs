@@ -234,6 +234,7 @@ unsafe extern "system" {
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThreadId() -> DWORD;
     pub fn GetTickCount64() -> u64;
+    pub fn Sleep(dwMilliseconds: DWORD);
     pub fn VirtualAlloc(
         lpAddress: *mut c_void,
         dwSize: usize,

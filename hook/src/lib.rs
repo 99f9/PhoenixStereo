@@ -1,10 +1,10 @@
 //! Discord Phoenix Stereo Audio Hook DLL (`phoenix_stereo_hook.dll`).
 //!
-//! Hooks nine verified entry points inside `discord_media.exe` (or `Discord.exe` in
-//! `LIBDISCORD_MEDIA_MODE=in_process` mode) and hosts an optional native Discord-dark
-//! docked overlay UI owned by Discord Phoenix's main window:
-//!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x74c) 1 -> 2
-//!   2. `AudioDeviceManager::reopen_device` -> forces `capture_format.channels` (+0x74c) 1 -> 2
+//! Hooks nine verified entry points inside `discord_media_core.dll` (Official Discord Phoenix 2.0)
+//! or `Discord.exe` / `discord_media.exe` (Legacy Beta / out-of-process mode) and hosts an
+//! optional native Tokyo Night docked overlay UI owned by Discord Phoenix's main window:
+//!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x73c / +0x74c) 1 -> 2
+//!   2. `AudioDeviceManager::reopen_device` -> forces `capture_format.channels` (+0x73c / +0x74c) 1 -> 2
 //!   3. `Conn::set_codecs`                  -> forces `selection.stereo_send = true` (+0x58)
 //!   4. `OpusEncoder::new`                  -> guarantees stereo (2ch + OPUS_APPLICATION_AUDIO)
 //!   5. `opus_encoder_create`               -> applies bitrate/CBR/CELT/Music/Fullband/DTX/C10/24-bit
@@ -26,9 +26,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_stereo_shared::{
-    opus, parse_pe64_text, scan_aob, sigs,
+    calc_stolen_len, opus, parse_pe64_text, resolve_stereo_hooks,
     updater::{self, UpdateCheckResult, UpdateInfo},
-    Signature, StereoConfig,
+    ResolvedStereo, StereoConfig,
 };
 use trampoline::InlineHook;
 use win32::*;
@@ -49,6 +49,10 @@ static ORIG_VOICE_PROC_CONFIGURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_APM_PROCESS_CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_OPEN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_REOPEN: AtomicUsize = AtomicUsize::new(0);
+
+// Auto-extracted `AudioDeviceManager` capture_format offsets (0x738/0x73c on 2.0, 0x748/0x74c on Beta)
+static CAPTURE_SR_OFF: AtomicUsize = AtomicUsize::new(0x748);
+static CAPTURE_CH_OFF: AtomicUsize = AtomicUsize::new(0x74c);
 
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -523,17 +527,16 @@ unsafe extern "C" fn detour_voice_processing_configure(
 ) -> *mut u8 {
     let cfg = reload_config();
     if cfg.enabled && !stage.is_null() {
-        let prev_67a = unsafe { *stage.add(0x67a) };
         let prev_67b = unsafe { *stage.add(0x67b) };
-        let has_aec = unsafe { *(stage.add(0x640) as *const usize) } != 0;
+        let prev_67e = unsafe { *stage.add(0x67e) };
         if capture_channels >= 2 && prev_67b == 0 {
             unsafe { *stage.add(0x67b) = 1 };
             log_line(&format!(
-                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} has_aec={has_aec} 0x67a={prev_67a} | forced multi_channel_capture 0 -> 1"
+                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} collapse_mono={prev_67e} | forced multi_channel_capture 0 -> 1"
             ));
         } else {
             log_line(&format!(
-                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} has_aec={has_aec} 0x67a={prev_67a} 0x67b={prev_67b}"
+                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} collapse_mono={prev_67e} multi_ch={prev_67b}"
             ));
         }
     }
@@ -544,7 +547,7 @@ unsafe extern "C" fn detour_voice_processing_configure(
 
 unsafe fn force_capture_stereo_format(this: *mut u8, dir: u8, site: &str) {
     // dir == 0 is Capture (dir == 1 is Playback).
-    // +0x748 is capture_format.sample_rate (u32), +0x74c is capture_format.channels (u16).
+    // capture_format.sample_rate (u32) + capture_format.channels (u16) offsets are auto-extracted at init.
     if dir != 0 || this.is_null() {
         return;
     }
@@ -552,19 +555,21 @@ unsafe fn force_capture_stereo_format(this: *mut u8, dir: u8, site: &str) {
     if !cfg.enabled {
         return;
     }
-    let sr = unsafe { *(this.add(0x748) as *const u32) };
-    let ch_ptr = unsafe { this.add(0x74c) as *mut u16 };
+    let sr_off = CAPTURE_SR_OFF.load(Ordering::Relaxed);
+    let ch_off = CAPTURE_CH_OFF.load(Ordering::Relaxed);
+    let sr = unsafe { *(this.add(sr_off) as *const u32) };
+    let ch_ptr = unsafe { this.add(ch_off) as *mut u16 };
     let prev_ch = unsafe { *ch_ptr };
     if (8_000..=192_000).contains(&sr) && prev_ch == 1 {
         unsafe { *ch_ptr = 2 };
         LAST_CAPTURE_CH.store(2, Ordering::Relaxed);
         log_line(&format!(
-            "{site}(capture): forced capture_format channels 1 -> 2 (sr={sr} Hz)"
+            "{site}(capture): forced capture_format channels 1 -> 2 (sr={sr} Hz, off=+{ch_off:#x})"
         ));
     } else {
         LAST_CAPTURE_CH.store(prev_ch as u32, Ordering::Relaxed);
         log_line(&format!(
-            "{site}(capture): capture_format sr={sr} Hz ch={prev_ch}"
+            "{site}(capture): capture_format sr={sr} Hz ch={prev_ch} (off=+{ch_off:#x})"
         ));
     }
 }
@@ -669,15 +674,8 @@ unsafe extern "C" fn detour_apm_process_capture(
                 "APM [frame={frame_idx}]: WARNING capture_ch={capture_ch} len={samples_len} (Windows capture device is MONO; set to 2-channel 48000 Hz in Windows Sound Settings)"
             ));
         } else {
-            let vps_ptr = unsafe { *(apm.add(0x140) as *const *const u8) };
-            let krisp_active = unsafe { *(apm.add(0x160) as *const usize) } != 0;
-            let vps_collapse = if !vps_ptr.is_null() {
-                unsafe { *vps_ptr.add(0x67e) != 0 }
-            } else {
-                false
-            };
             log_line(&format!(
-                "APM [frame={frame_idx}]: ch=2 len={samples_len} vps_mono={vps_collapse} krisp={krisp_active} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total}",
+                "APM [frame={frame_idx}]: ch=2 len={samples_len} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total}",
                 in_metrics.0, in_metrics.1, in_metrics.2,
                 out_metrics.0, out_metrics.1, out_metrics.2
             ));
@@ -773,22 +771,65 @@ unsafe extern "C" fn detour_opus_encode_float(
 }
 
 // ---------------------------------------------------------------------------
-// Module scanning & hook installation
+// Module discovery, structural scanning & hook installation
 // ---------------------------------------------------------------------------
 
-unsafe fn resolve_sig(text_base: *const u8, text_len: usize, sig: &Signature) -> Option<*mut u8> {
-    let slice = unsafe { core::slice::from_raw_parts(text_base, text_len) };
-    let hits = scan_aob(slice, sig.pattern);
-    if hits.len() == 1 {
-        Some(unsafe { text_base.add(hits[0]) as *mut u8 })
-    } else {
-        log_line(&format!(
-            "ERROR: signature '{}' matched {} time(s) (expected 1)",
-            sig.name,
-            hits.len()
-        ));
-        None
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+unsafe fn scan_module_stereo(base: *const u8) -> Option<(usize, usize, ResolvedStereo)> {
+    if base.is_null() {
+        return None;
     }
+    let header = unsafe { core::slice::from_raw_parts(base, 4096) };
+    let text = parse_pe64_text(header)?;
+    let text_len = text.virtual_size.min(text.raw_size);
+    if text_len < 0x1000 {
+        return None;
+    }
+    let text_slice = unsafe { core::slice::from_raw_parts(base.add(text.rva), text_len) };
+    let resolved = resolve_stereo_hooks(text_slice, text.rva);
+    Some((text.rva, text_len, resolved))
+}
+
+unsafe fn locate_audio_module() -> Option<(&'static str, *const u8, usize, usize, ResolvedStereo)> {
+    let media_core_w = wide_z("discord_media_core.dll");
+
+    // 1. Official Discord Phoenix 2.0: media engine lives in `discord_media_core.dll`.
+    let mc = unsafe { GetModuleHandleW(media_core_w.as_ptr()) } as *const u8;
+    if !mc.is_null() {
+        if let Some((rva, len, res)) = unsafe { scan_module_stereo(mc) } {
+            if res.resolved_count() > 0 {
+                return Some(("discord_media_core.dll", mc, rva, len, res));
+            }
+        }
+    }
+
+    // 2. Legacy Phoenix Beta / out-of-process `discord_media.exe`: audio engine lives in host module.
+    let host = unsafe { GetModuleHandleW(core::ptr::null()) } as *const u8;
+    if !host.is_null() {
+        if let Some((rva, len, res)) = unsafe { scan_module_stereo(host) } {
+            if res.opus_encoder_new.is_some() || res.conn_set_codecs.is_some() {
+                return Some(("host module", host, rva, len, res));
+            }
+        }
+    }
+
+    // 3. Official Discord Phoenix 2.0 where `discord_media_core.dll` is loaded lazily after startup.
+    log_line("Waiting for discord_media_core.dll to load...");
+    for _ in 0..240 {
+        unsafe { Sleep(500) };
+        let mc = unsafe { GetModuleHandleW(media_core_w.as_ptr()) } as *const u8;
+        if !mc.is_null() {
+            if let Some((rva, len, res)) = unsafe { scan_module_stereo(mc) } {
+                if res.resolved_count() > 0 {
+                    return Some(("discord_media_core.dll", mc, rva, len, res));
+                }
+            }
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
@@ -802,7 +843,8 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
 
     let cfg = reload_config();
     log_line(&format!(
-        "=== phoenix_stereo_hook initialized (by 99f9 · https://github.com/99f9) | enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} disable_dtx={} comp={} lsb={} ui={} ===",
+        "=== phoenix_stereo_hook v{} initialized (by 99f9 · https://github.com/99f9) | enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} disable_dtx={} comp={} lsb={} ui={} ===",
+        updater::APP_VERSION,
         cfg.enabled,
         opus::FIXED_BITRATE_BPS,
         cfg.gain_db,
@@ -816,102 +858,13 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
         cfg.ui_enabled
     ));
 
-    let base = unsafe { GetModuleHandleW(core::ptr::null()) } as *const u8;
-    if base.is_null() {
-        log_line("ERROR: GetModuleHandleW(NULL) returned null");
-        return 1;
-    }
-
-    let header = unsafe { core::slice::from_raw_parts(base, 4096) };
-    let Some(text) = parse_pe64_text(header) else {
-        log_line("ERROR: failed to parse PE64 .text section of host module");
-        return 1;
-    };
-
-    let text_base = unsafe { base.add(text.rva) };
-    let text_len = text.virtual_size.min(text.raw_size);
-    log_line(&format!(
-        "Host module base={base:?} .text rva={:#x} len={:#x}",
-        text.rva, text_len
-    ));
-
-    let mut installed = Vec::new();
-    let specs: &[(&Signature, usize, &AtomicUsize)] = &[
-        (
-            &sigs::OPUS_ENCODER_CTL,
-            detour_opus_encoder_ctl as *const () as usize,
-            &ORIG_OPUS_ENCODER_CTL,
-        ),
-        (
-            &sigs::OPUS_ENCODE_FLOAT,
-            detour_opus_encode_float as *const () as usize,
-            &ORIG_OPUS_ENCODE_FLOAT,
-        ),
-        (
-            &sigs::OPUS_ENCODER_CREATE,
-            detour_opus_encoder_create as *const () as usize,
-            &ORIG_OPUS_ENCODER_CREATE,
-        ),
-        (
-            &sigs::OPUS_ENCODER_NEW,
-            detour_opus_encoder_new as *const () as usize,
-            &ORIG_OPUS_ENCODER_NEW,
-        ),
-        (
-            &sigs::CONN_SET_CODECS,
-            detour_conn_set_codecs as *const () as usize,
-            &ORIG_CONN_SET_CODECS,
-        ),
-        (
-            &sigs::VOICE_PROCESSING_CONFIGURE,
-            detour_voice_processing_configure as *const () as usize,
-            &ORIG_VOICE_PROC_CONFIGURE,
-        ),
-        (
-            &sigs::APM_PROCESS_CAPTURE,
-            detour_apm_process_capture as *const () as usize,
-            &ORIG_APM_PROCESS_CAPTURE,
-        ),
-        (
-            &sigs::AUDIO_DEV_OPEN_DEVICE,
-            detour_audio_dev_open as *const () as usize,
-            &ORIG_AUDIO_DEV_OPEN,
-        ),
-        (
-            &sigs::AUDIO_DEV_REOPEN_DEVICE,
-            detour_audio_dev_reopen as *const () as usize,
-            &ORIG_AUDIO_DEV_REOPEN,
-        ),
-    ];
-
-    for (sig, detour_addr, orig_slot) in specs {
-        let Some(target) = (unsafe { resolve_sig(text_base, text_len, sig) }) else {
-            continue;
-        };
-        let rva = (target as usize) - (base as usize);
-        match unsafe { InlineHook::install(target, *detour_addr, sig.stolen_len, orig_slot) } {
-            Ok(hook) => {
-                log_line(&format!(
-                    "Hooked {:31} @ {target:?} (rva={rva:#x}, stolen={}B)",
-                    sig.name, sig.stolen_len
-                ));
-                installed.push(hook);
-            }
-            Err(e) => {
-                log_line(&format!("ERROR: failed to hook {}: {e}", sig.name));
-            }
-        }
-    }
-
-    let count = installed.len();
-    let _ = INSTALLED_HOOKS.set(Mutex::new(installed));
-
+    // Start overlay UI and async update check immediately so the Tokyo Night pill appears
+    // even if `discord_media_core.dll` is loaded lazily after Discord Phoenix launches.
     if cfg.ui_enabled {
         ui::start_ui_thread(hmod);
         log_line("Overlay UI active (click pill to expand, Alt+Shift+S to hide/show).");
     }
 
-    // Check GitHub (99f9/PhoenixStereo) asynchronously so startup never blocks.
     unsafe {
         let h_upd = CreateThread(
             core::ptr::null_mut(),
@@ -926,8 +879,107 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
         }
     }
 
+    let Some((mod_label, base, text_rva, text_len, resolved)) = (unsafe { locate_audio_module() }) else {
+        log_line("ERROR: timed out waiting for discord_media_core.dll (and audio hooks not found in host module)");
+        return 1;
+    };
+
+    CAPTURE_SR_OFF.store(resolved.capture_sr_off, Ordering::Release);
+    CAPTURE_CH_OFF.store(resolved.capture_ch_off, Ordering::Release);
     log_line(&format!(
-        "Ready: {count}/{} hooks active. Join or rejoin a voice channel to activate stereo.",
+        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x}",
+        resolved.capture_sr_off, resolved.capture_ch_off
+    ));
+
+    let mut installed = Vec::new();
+    let specs: &[(&str, Option<usize>, usize, &AtomicUsize)] = &[
+        (
+            "opus_encoder_ctl",
+            resolved.opus_encoder_ctl,
+            detour_opus_encoder_ctl as *const () as usize,
+            &ORIG_OPUS_ENCODER_CTL,
+        ),
+        (
+            "opus_encode_float",
+            resolved.opus_encode_float,
+            detour_opus_encode_float as *const () as usize,
+            &ORIG_OPUS_ENCODE_FLOAT,
+        ),
+        (
+            "opus_encoder_create",
+            resolved.opus_encoder_create,
+            detour_opus_encoder_create as *const () as usize,
+            &ORIG_OPUS_ENCODER_CREATE,
+        ),
+        (
+            "OpusEncoder::new",
+            resolved.opus_encoder_new,
+            detour_opus_encoder_new as *const () as usize,
+            &ORIG_OPUS_ENCODER_NEW,
+        ),
+        (
+            "Conn::set_codecs",
+            resolved.conn_set_codecs,
+            detour_conn_set_codecs as *const () as usize,
+            &ORIG_CONN_SET_CODECS,
+        ),
+        (
+            "VoiceProcessingStage::configure",
+            resolved.voice_proc_configure,
+            detour_voice_processing_configure as *const () as usize,
+            &ORIG_VOICE_PROC_CONFIGURE,
+        ),
+        (
+            "AudioProcessing::process_capture",
+            resolved.apm_process_capture,
+            detour_apm_process_capture as *const () as usize,
+            &ORIG_APM_PROCESS_CAPTURE,
+        ),
+        (
+            "AudioDeviceManager::open_device",
+            resolved.audio_dev_open,
+            detour_audio_dev_open as *const () as usize,
+            &ORIG_AUDIO_DEV_OPEN,
+        ),
+        (
+            "AudioDeviceManager::reopen_device",
+            resolved.audio_dev_reopen,
+            detour_audio_dev_reopen as *const () as usize,
+            &ORIG_AUDIO_DEV_REOPEN,
+        ),
+    ];
+
+    for (name, rva_opt, detour_addr, orig_slot) in specs {
+        let Some(rva) = *rva_opt else {
+            log_line(&format!("ERROR: failed to resolve {name} in {mod_label}"));
+            continue;
+        };
+        let target = unsafe { base.add(rva) as *mut u8 };
+        let prologue = unsafe { core::slice::from_raw_parts(target, 32) };
+        let Some(stolen_len) = calc_stolen_len(prologue) else {
+            log_line(&format!(
+                "ERROR: unsupported prologue for {name} @ rva={rva:#x}"
+            ));
+            continue;
+        };
+        match unsafe { InlineHook::install(target, *detour_addr, stolen_len, orig_slot) } {
+            Ok(hook) => {
+                log_line(&format!(
+                    "Hooked {name:32} @ {target:?} (rva={rva:#x}, stolen={stolen_len}B)"
+                ));
+                installed.push(hook);
+            }
+            Err(e) => {
+                log_line(&format!("ERROR: failed to hook {name}: {e}"));
+            }
+        }
+    }
+
+    let count = installed.len();
+    let _ = INSTALLED_HOOKS.set(Mutex::new(installed));
+
+    log_line(&format!(
+        "Ready: {count}/{} hooks active in {mod_label}. Join or rejoin a voice channel to activate stereo.",
         specs.len()
     ));
     0

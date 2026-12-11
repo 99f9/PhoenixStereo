@@ -54,11 +54,12 @@ function Write-Warn([string]$msg) { Write-Host "  [!] $msg" -ForegroundColor Yel
 function Write-Err([string]$msg)  { Write-Host "  [x] $msg" -ForegroundColor Red }
 
 function Get-PhoenixProcesses {
-    Get-Process -Name "Discord" -ErrorAction SilentlyContinue | Where-Object {
+    Get-Process -Name "Discord", "DiscordPTB", "DiscordCanary" -ErrorAction SilentlyContinue | Where-Object {
         try {
             $p = $_.Path
             if (-not $p) { return $false }
             $dir = Split-Path -Parent $p
+            (Test-Path (Join-Path $dir "discord_media_core.dll")) -or
             (Test-Path (Join-Path $dir "Discord Phoenix Crash Handler.exe")) -or
             (Test-Path (Join-Path $dir "discord_media.exe"))
         } catch { $false }
