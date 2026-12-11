@@ -27,6 +27,7 @@ param(
     [switch]$NoAutoStart,
     [switch]$ForceBuild,
     [switch]$RestartDiscord,
+    [switch]$NoPause,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "PhoenixStereo")
 )
 
@@ -54,11 +55,12 @@ function Write-Warn([string]$msg) { Write-Host "  [!] $msg" -ForegroundColor Yel
 function Write-Err([string]$msg)  { Write-Host "  [x] $msg" -ForegroundColor Red }
 
 function Get-PhoenixProcesses {
-    Get-Process -Name "Discord" -ErrorAction SilentlyContinue | Where-Object {
+    Get-Process -Name "Discord", "DiscordPTB", "DiscordCanary" -ErrorAction SilentlyContinue | Where-Object {
         try {
             $p = $_.Path
             if (-not $p) { return $false }
             $dir = Split-Path -Parent $p
+            (Test-Path (Join-Path $dir "discord_media_core.dll")) -or
             (Test-Path (Join-Path $dir "Discord Phoenix Crash Handler.exe")) -or
             (Test-Path (Join-Path $dir "discord_media.exe"))
         } catch { $false }
@@ -243,11 +245,13 @@ try {
 }
 Write-Ok "Installed to $InstallDir"
 
-$srcUpdater = Join-Path $ScriptDir "update.ps1"
-if (Test-Path $srcUpdater) {
-    $destUpdater = Join-Path $InstallDir "update.ps1"
-    if ($srcUpdater -ne $destUpdater) {
-        Copy-Item -Path $srcUpdater -Destination $destUpdater -Force -ErrorAction SilentlyContinue
+foreach ($helper in @("update.ps1", "update.bat")) {
+    $srcHelper = Join-Path $ScriptDir $helper
+    if (Test-Path $srcHelper) {
+        $destHelper = Join-Path $InstallDir $helper
+        if ($srcHelper -ne $destHelper) {
+            Copy-Item -Path $srcHelper -Destination $destHelper -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -272,4 +276,4 @@ Write-Host "  - Press Alt+Shift+S anytime to hide/show the overlay." -Foreground
 Write-Host "  - Rejoin your voice channel once if you were already in a call." -ForegroundColor Gray
 Write-Host ""
 
-pause
+if (-not $NoPause) { pause }

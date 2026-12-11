@@ -5,7 +5,7 @@
 **True 510 kbps stereo mic audio, a dB volume booster, and a Tokyo Night overlay for Discord Project Phoenix.**
 
 [![Platform](https://img.shields.io/badge/Windows-x64-1f2233?style=flat-square&logo=windows&logoColor=7aa2f7)](#)
-[![Discord Phoenix](https://img.shields.io/badge/Discord%20Phoenix-0.1.0.2208-1f2233?style=flat-square&colorA=1f2233&colorB=7aa2f7)](#)
+[![Discord Phoenix](https://img.shields.io/badge/Discord%20Phoenix-2.0%20%2B%20Beta-1f2233?style=flat-square&colorA=1f2233&colorB=7aa2f7)](#)
 [![Codec](https://img.shields.io/badge/Opus-510%20kbps%20Stereo-1f2233?style=flat-square&colorA=1f2233&colorB=bb9af7)](#)
 [![Zero Patch](https://img.shields.io/badge/Disk%20Patching-None-1f2233?style=flat-square&colorA=1f2233&colorB=9ece6a)](#)
 [![Author](https://img.shields.io/badge/by-99f9-1f2233?style=flat-square&logo=github&logoColor=f7768e)](https://github.com/99f9)
@@ -18,30 +18,30 @@ Discord Project Phoenix (and Discord Electron) downmixes microphone capture to m
 
 ### What it does
 - **True 2-channel stereo at 510 kbps** — locks Opus to 510k CBR, CELT-only, 20 kHz fullband, music signal, complexity 10, 24-bit input, and DTX off.
-- **Built-in dB booster (`-12 dB` to `+30 dB`)** — real-time volume boost with soft peak limiting.
-- **Built-in UI** — Shows live L/R meters, collapses, updates settings live, and checks [GitHub releases](https://github.com/99f9/PhoenixStereo/releases) for updates on startup.
+- **Built-in dB booster (`-12 dB` to `+30 dB`)** — real-time click-free volume boost with smooth ramping, soft peak limiting, and live `LIMIT` indicator.
+- **Built-in UI** — Per-monitor DPI aware Tokyo Night overlay with live L/R peak-hold meters, mouse-wheel gain control, live hook status, and [GitHub release](https://github.com/99f9/PhoenixStereo/releases) update notifications.
 - **Auto run, no console** — installs to `%LocalAppData%\PhoenixStereo` and starts silently with Windows.
 
-> **Tested on:** **Discord Phoenix `0.1.0.2208`** (Windows x64) alongside **[sunbird.tools](https://sunbird.tools)**. Hooks resolve dynamically via AOB signatures, so newer builds can be checked with `phoenix-stereo.exe --verify`.
+> **Tested on:** **Official Discord Phoenix 2.0** (`2.0.35785.0` Stable & `2.0.35742.0` Canary, Windows x64 — Stable / PTB / Canary supported) and **Legacy Beta `0.1.0.2208`** (alongside **[sunbird.tools](https://sunbird.tools)**). Hooks resolve structurally in `discord_media_core.dll` (or `Discord.exe` on legacy builds), so newer builds can be checked anytime with `phoenix-stereo.exe --verify`.
 
 ---
 
 ## Install
 
-Download a release (or clone this repo) and run the PowerShell installer:
+Download a release (or clone this repo) and double-click **`install.bat`** *(auto-elevates as Admin and bypasses PowerShell execution policy)*, or run the PowerShell script directly:
 
 ```powershell
 .\install.ps1
 ```
 
-> If PowerShell blocks local scripts, run:
+> If PowerShell blocks local scripts, run `install.bat` or:
 > ```powershell
 > powershell -ExecutionPolicy Bypass -File .\install.ps1
 > ```
 
-No admin rights needed. The installer copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
+The installer copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
 
-To update to the latest GitHub release (preserving your settings), check status, or uninstall:
+To update to the latest GitHub release (preserving your settings), double-click **`update.bat`** (also copied into `%LocalAppData%\PhoenixStereo`) or run:
 
 ```powershell
 # Update from github.com/99f9/PhoenixStereo (or run from %LocalAppData%\PhoenixStereo\update.ps1)
@@ -78,7 +78,8 @@ Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the b
 
 | Control | What it does |
 |---|---|
-| **Gain buttons / slider** | Boost or cut mic volume (`-12` to `+30 dB`) live |
+| **Gain buttons / slider** | Boost or cut mic volume (`-12` to `+30 dB`) live with smooth ramping |
+| **Mouse wheel on Volume card** | Fine-tune boost (`±1 dB`, hold `Shift` for `±3 dB`) |
 | **Double-click slider** | Reset gain back to `0 dB` |
 | **Opus & DSP toggles** | Apply immediately *(toggling Master Stereo requires rejoining VC)* |
 | **Right-click pill** or **`×`** | Hide the overlay |
@@ -106,8 +107,8 @@ Normally `phoenix-stereo.exe` starts silently with no console window. If you wan
 # Start with +6 dB boost and expanded panel
 & "$env:LOCALAPPDATA\PhoenixStereo\phoenix-stereo.exe" --gain +6 --expanded --console
 
-# Check that all 9 hooks match your Discord Phoenix binary
-& "$env:LOCALAPPDATA\PhoenixStereo\phoenix-stereo.exe" --verify "$env:LOCALAPPDATA\DiscordPhoenix\app\Discord.exe"
+# Check that all 9 hooks match your Discord Phoenix installation (automatically checks discord_media_core.dll on 2.0)
+& "$env:LOCALAPPDATA\PhoenixStereo\phoenix-stereo.exe" --verify "$env:LOCALAPPDATA\Discord\phoenix-2.0.101321\Discord.exe"
 ```
 
 | Flag | Description |
@@ -135,7 +136,7 @@ Normally `phoenix-stereo.exe` starts silently with no console window. If you wan
 <details>
 <summary><strong>How it works under the hood</strong></summary>
 
-Discord Project Phoenix uses a native Rust media engine (`libdiscord/media_engine`) linked with `libopus 1.5.2`. Instead of patching binaries on disk, `phoenix_stereo_hook.dll` scans `.text` in memory for 9 unique x64 AOB signatures and installs inline trampoline hooks:
+Discord Project Phoenix uses a native Rust media engine (`libdiscord/media_engine`) linked with `libopus 1.5.2`, packaged inside `discord_media_core.dll` on official Phoenix 2.0 builds (or embedded in `Discord.exe` / `discord_media.exe` on legacy beta builds). Instead of patching binaries on disk, `phoenix_stereo_hook.dll` structurally resolves all 9 entry points in `.text`, auto-extracts version-specific struct offsets (`capture_format`), decodes each x64 prologue boundary dynamically, and installs inline trampoline hooks:
 
 1. `AudioDeviceManager::open_device` & `reopen_device` — switches `capture_format.channels` from `1` to `2` so WASAPI capture stops downmixing stereo devices.
 2. `VoiceProcessingStage::configure` — sets `multi_channel_capture = true` so APM doesn't collapse channels to mono.

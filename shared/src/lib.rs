@@ -1,4 +1,5 @@
-//! Shared configuration, Opus ctl constants, AOB signatures, and GitHub update checker for Discord Phoenix Stereo.
+//! Shared configuration, Opus ctl constants, structural hook resolver, x64 prologue
+//! length decoder, and GitHub update checker for Discord Phoenix Stereo.
 
 pub mod updater;
 
@@ -25,15 +26,130 @@ pub mod opus {
     pub const FIXED_BITRATE_BPS: u32 = 510_000;
 }
 
-/// AOB signature definition for resolving function entry points across ASLR / builds.
-#[derive(Clone, Copy)]
-pub struct Signature {
-    pub name: &'static str,
-    /// `Some(byte)` matches exact byte, `None` is a wildcard (`??`).
-    pub pattern: &'static [Option<u8>],
-    /// Exact number of prologue bytes (>= 14) to copy into the trampoline.
-    /// Must end on an x64 instruction boundary and contain no RIP-relative operands.
-    pub stolen_len: usize,
+/// Minimal x86_64 instruction-length decoder (covering MSVC/LLVM Rust prologues).
+/// Returns `None` for unsupported opcodes, direct relative branches (`E8`/`E9`),
+/// or RIP-relative memory operands (`mod=0, rm=5`) that cannot be copied raw into a trampoline.
+fn insn_len_no_rip(code: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+
+    // Legacy prefixes
+    while i < code.len() && matches!(code[i], 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x3E) {
+        i += 1;
+        if i > 4 {
+            return None;
+        }
+    }
+    if i >= code.len() {
+        return None;
+    }
+
+    // Optional REX prefix
+    let mut rex = 0u8;
+    if (code[i] & 0xF0) == 0x40 {
+        rex = code[i];
+        i += 1;
+        if i >= code.len() {
+            return None;
+        }
+    }
+    let rex_w = (rex & 0x08) != 0;
+
+    let op = code[i];
+    i += 1;
+
+    match op {
+        // push/pop reg, nop, ret
+        0x50..=0x5F | 0x90 | 0xC3 => Some(i),
+        // push imm8 / mov r8, imm8
+        0x6A | 0xB0..=0xB7 => (i + 1 <= code.len()).then_some(i + 1),
+        // push imm32
+        0x68 => (i + 4 <= code.len()).then_some(i + 4),
+        // mov reg, imm32 / movabs reg, imm64
+        0xB8..=0xBF => {
+            let imm = if rex_w { 8 } else { 4 };
+            (i + imm <= code.len()).then_some(i + imm)
+        }
+        // Two-byte opcode 0F xx
+        0x0F => {
+            if i >= code.len() {
+                return None;
+            }
+            let op2 = code[i];
+            i += 1;
+            match op2 {
+                // movzx / movsx / movups / movaps / movdqa / imul / cmovcc
+                0x10 | 0x11 | 0x28 | 0x29 | 0x40..=0x4F | 0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF => {
+                    modrm_len_no_rip(code, i)
+                }
+                _ => None,
+            }
+        }
+        // ALU r/m, imm8 / mov r/m8, imm8
+        0x83 | 0xC6 => modrm_len_no_rip(code, i).and_then(|n| (n + 1 <= code.len()).then_some(n + 1)),
+        // ALU r/m, imm32 / mov r/m, imm32
+        0x81 | 0xC7 => modrm_len_no_rip(code, i).and_then(|n| (n + 4 <= code.len()).then_some(n + 4)),
+        // mov / lea / add / sub / xor / cmp / test / and / or with ModR/M
+        0x00..=0x03
+        | 0x08..=0x0B
+        | 0x20..=0x23
+        | 0x28..=0x2B
+        | 0x30..=0x33
+        | 0x38..=0x3B
+        | 0x63
+        | 0x84..=0x8B
+        | 0x8D => modrm_len_no_rip(code, i),
+        _ => None,
+    }
+}
+
+fn modrm_len_no_rip(code: &[u8], mut i: usize) -> Option<usize> {
+    if i >= code.len() {
+        return None;
+    }
+    let modrm = code[i];
+    i += 1;
+    let md = modrm >> 6;
+    let rm = modrm & 7;
+
+    if md != 3 && rm == 4 {
+        if i >= code.len() {
+            return None;
+        }
+        let sib = code[i];
+        i += 1;
+        let base = sib & 7;
+        if md == 0 && base == 5 {
+            i += 4;
+        }
+    }
+
+    match md {
+        0 => {
+            if rm == 5 {
+                // RIP-relative disp32 cannot be copied verbatim without relocation
+                return None;
+            }
+        }
+        1 => i += 1,
+        2 => i += 4,
+        _ => {}
+    }
+
+    (i <= code.len()).then_some(i)
+}
+
+/// Computes the exact number of prologue bytes (`>= 14`, `<= 32`) ending on an x86_64
+/// instruction boundary with no RIP-relative operands, suitable for `InlineHook::install`.
+pub fn calc_stolen_len(code: &[u8]) -> Option<usize> {
+    let mut total = 0usize;
+    while total < 14 {
+        let step = insn_len_no_rip(&code[total..])?;
+        total += step;
+        if total > 32 {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 macro_rules! aob {
@@ -44,175 +160,485 @@ macro_rules! aob {
     (@byte $b:literal) => { Some($b) };
 }
 
-/// Verified unique AOB signatures (1 match each in both `discord_media.exe` and `Discord.exe`).
-pub mod sigs {
-    use super::Signature;
+const PAT_OPUS_ENCODER_NEW: &[Option<u8>] = aob![
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
+    0x48, 0x81, 0xEC, ?, 0x00, 0x00, 0x00,
+    0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0xC7, 0x45, ?, 0xFE, 0xFF, 0xFF, 0xFF,
+    0x4D, 0x89, 0xCE, 0x44, 0x89, 0xC7, 0x89, 0xD3, 0x48, 0x89, 0xCE
+];
 
-    /// `media_engine::conn::Conn::set_codecs(&mut self, selection: &CodecSelection, ...)`
-    /// Offset `+0x58` inside `selection` (RDX) is `stereo_send: bool`.
-    /// Prologue (19 bytes): `push rbp..rbx; sub rsp, 0x208` (no RIP-rel).
-    pub const CONN_SET_CODECS: Signature = Signature {
-        name: "Conn::set_codecs",
-        pattern: aob![
-            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
-            0x48, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00,
-            0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
-            0x48, 0xC7, 0x85, 0x80, 0x01, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF,
-            0x4C, 0x89, 0x8D, 0x48, 0x01, 0x00, 0x00
-        ],
-        stolen_len: 19,
+const PAT_BETA_REOPEN_DEV: &[Option<u8>] = aob![
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+    0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
+    0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0xC7, 0x85, 0xA0, 0x00, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF,
+    0x4C, 0x89, 0x8D, 0x90, 0x00, 0x00, 0x00,
+    0x4C, 0x89, 0x85, 0x88, 0x00, 0x00, 0x00,
+    0x88, 0xD3, 0x48, 0x89, 0xCE, 0x48, 0x81, 0xC1, 0xB0, 0x03, 0x00, 0x00
+];
+
+/// Resolved RVAs and auto-extracted struct offsets for all 9 stereo hooks.
+/// Works across Official Discord Phoenix 2.0 (`discord_media_core.dll`, Stable & Canary)
+/// and Legacy Discord Phoenix Beta (`Discord.exe` / `discord_media.exe`).
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedStereo {
+    pub opus_encoder_ctl: Option<usize>,
+    pub opus_encode_float: Option<usize>,
+    pub opus_encoder_create: Option<usize>,
+    pub opus_encoder_new: Option<usize>,
+    pub conn_set_codecs: Option<usize>,
+    pub voice_proc_configure: Option<usize>,
+    pub apm_process_capture: Option<usize>,
+    pub audio_dev_open: Option<usize>,
+    pub audio_dev_reopen: Option<usize>,
+    /// Auto-extracted `AudioDeviceManager` capture format offsets:
+    /// `+0x738 / +0x73c` on Official Phoenix 2.0, `+0x748 / +0x74c` on Legacy Beta.
+    pub capture_sr_off: usize,
+    pub capture_ch_off: usize,
+}
+
+impl ResolvedStereo {
+    pub const TOTAL_HOOKS: usize = 9;
+
+    pub fn entries(&self) -> [(&'static str, Option<usize>); 9] {
+        [
+            ("Conn::set_codecs", self.conn_set_codecs),
+            ("OpusEncoder::new", self.opus_encoder_new),
+            ("opus_encoder_create", self.opus_encoder_create),
+            ("opus_encoder_ctl", self.opus_encoder_ctl),
+            ("opus_encode_float", self.opus_encode_float),
+            ("VoiceProcessingStage::configure", self.voice_proc_configure),
+            ("AudioProcessing::process_capture", self.apm_process_capture),
+            ("AudioDeviceManager::open_device", self.audio_dev_open),
+            ("AudioDeviceManager::reopen_device", self.audio_dev_reopen),
+        ]
+    }
+
+    pub fn resolved_count(&self) -> usize {
+        self.entries().iter().filter(|(_, rva)| rva.is_some()).count()
+    }
+}
+
+fn text_slice<'a>(text: &'a [u8], text_rva: usize, rva: usize, len: usize) -> Option<&'a [u8]> {
+    let off = rva.checked_sub(text_rva)?;
+    let end = off.checked_add(len)?;
+    text.get(off..end)
+}
+
+fn find_first_call_in(text: &[u8], text_rva: usize, start_rva: usize, max_scan: usize) -> Option<(usize, usize)> {
+    let code = text_slice(text, text_rva, start_rva, max_scan)?;
+    for i in 0..code.len().saturating_sub(5) {
+        if code[i] == 0xE8 {
+            let rel = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
+            let call_rva = start_rva + i;
+            let dst = ((call_rva as isize).wrapping_add(5).wrapping_add(rel as isize)) as usize;
+            if dst >= text_rva && (dst - text_rva) < text.len() {
+                return Some((call_rva, dst));
+            }
+        }
+    }
+    None
+}
+
+fn walk_back_to_prologue(text: &[u8], hit_off: usize, max_back: usize, prefix: &[u8]) -> Option<usize> {
+    let start = hit_off.saturating_sub(max_back);
+    let mut i = hit_off;
+    while i >= start {
+        if i + prefix.len() <= text.len() && &text[i..i + prefix.len()] == prefix {
+            return Some(i);
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > hay.len() {
+        return None;
+    }
+    let max_start = hay.len() - nlen;
+    if nlen >= 4 {
+        let first4 = u32::from_ne_bytes([needle[0], needle[1], needle[2], needle[3]]);
+        let mut i = 0usize;
+        while i <= max_start {
+            let word = u32::from_ne_bytes([hay[i], hay[i + 1], hay[i + 2], hay[i + 3]]);
+            if word == first4 && (nlen == 4 || &hay[i + 4..i + nlen] == &needle[4..]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    } else if nlen == 3 {
+        let b0 = needle[0];
+        let b1 = needle[1];
+        let b2 = needle[2];
+        let mut i = 0usize;
+        while i <= max_start {
+            if hay[i] == b0 && hay[i + 1] == b1 && hay[i + 2] == b2 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    } else {
+        hay.windows(nlen).position(|w| w == needle)
+    }
+}
+
+/// Structurally resolves all 9 stereo hooks and version-specific capture format offsets
+/// inside a PE64 `.text` section (`discord_media_core.dll` on Phoenix 2.0, or
+/// `Discord.exe` / `discord_media.exe` on Legacy Beta).
+pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
+    // 1. OpusEncoder::new
+    let opus_new_hits = scan_aob(text, PAT_OPUS_ENCODER_NEW);
+    let opus_encoder_new = if opus_new_hits.len() == 1 {
+        Some(text_rva + opus_new_hits[0])
+    } else {
+        None
     };
 
-    /// `OpusEncoder::new(out: *mut u8, payload_type: u32, stereo_enum: u32, cfg: *const u8) -> *mut u8`
-    /// `stereo_enum` (R8D): `0` = mono/VOIP, `1` = stereo/AUDIO.
-    /// Prologue (15 bytes): `push rbp..rbx; sub rsp, 0xd8` (no RIP-rel).
-    pub const OPUS_ENCODER_NEW: Signature = Signature {
-        name: "OpusEncoder::new",
-        pattern: aob![
-            0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
-            0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00,
-            0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
-            0x48, 0xC7, 0x45, 0x50, 0xFE, 0xFF, 0xFF, 0xFF,
-            0x4D, 0x89, 0xCE, 0x44, 0x89, 0xC7, 0x89, 0xD3, 0x48, 0x89, 0xCE
-        ],
-        stolen_len: 15,
-    };
+    // 2. opus_encoder_create & 3. opus_encoder_ctl traced structurally from OpusEncoder::new
+    let mut opus_encoder_create = None;
+    let mut opus_encoder_ctl = None;
+    if let Some(new_rva) = opus_encoder_new {
+        // 1st call in OpusEncoder::new -> wrapper -> 1st call = opus_encoder_create (checks 48000 = 0xbb80)
+        if let Some((_, wrap_create)) = find_first_call_in(text, text_rva, new_rva + 0x20, 0x40) {
+            if let Some((_, cand_create)) = find_first_call_in(text, text_rva, wrap_create, 0x60) {
+                if let Some(cb) = text_slice(text, text_rva, cand_create, 0x50) {
+                    if find_subslice(cb, &[0x81, 0xF9, 0x80, 0xBB, 0x00, 0x00]).is_some() {
+                        opus_encoder_create = Some(cand_create);
+                    }
+                }
+            }
+        }
+        // `mov r9d, 0xfa00` (64000 bps) -> next call -> wrapper -> 1st call = opus_encoder_ctl
+        if let Some(nb) = text_slice(text, text_rva, new_rva, 0x140) {
+            if let Some(p64k) = find_subslice(nb, &[0x41, 0xB9, 0x00, 0xFA, 0x00, 0x00]) {
+                if let Some((_, wrap_ctl)) = find_first_call_in(text, text_rva, new_rva + p64k + 6, 0x20)
+                {
+                    if let Some((_, cand_ctl)) = find_first_call_in(text, text_rva, wrap_ctl, 0x50) {
+                        if let Some(cb) = text_slice(text, text_rva, cand_ctl, 16) {
+                            if cb.starts_with(&[0x89, 0x54, 0x24, 0x10]) {
+                                opus_encoder_ctl = Some(cand_ctl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    /// C `opus_encoder_create(Fs: i32, channels: i32, application: i32, error: *mut i32) -> *mut c_void`
-    /// Prologue (15 bytes): `mov rax, rsp; mov [rax+8], rbx; mov [rax+0x10], rbp; mov [rax+0x18], rsi` (no RIP-rel).
-    pub const OPUS_ENCODER_CREATE: Signature = Signature {
-        name: "opus_encoder_create",
-        pattern: aob![
-            0x48, 0x8B, 0xC4,
-            0x48, 0x89, 0x58, 0x08,
-            0x48, 0x89, 0x68, 0x10,
-            0x48, 0x89, 0x70, 0x18,
-            0x48, 0x89, 0x78, 0x20,
-            0x41, 0x56, 0x48, 0x83, 0xEC, 0x20,
-            0x49, 0x8B, 0xD9, 0x41, 0x8B, 0xE8, 0x44, 0x8B, 0xF2, 0x8B, 0xF9,
-            0x81, 0xF9, 0x80, 0xBB, 0x00, 0x00
-        ],
-        stolen_len: 15,
-    };
-
-    /// C `opus_encoder_ctl(st: *mut c_void, request: i32, ...) -> i32`
-    /// Prologue (15 bytes): `mov [rsp+0x10], edx; mov r11, rsp; mov [r11+0x18], r8; mov [r11+0x20], r9` (no RIP-rel).
-    pub const OPUS_ENCODER_CTL: Signature = Signature {
-        name: "opus_encoder_ctl",
-        pattern: aob![
-            0x89, 0x54, 0x24, 0x10,
-            0x4C, 0x8B, 0xDC,
-            0x4D, 0x89, 0x43, 0x18,
-            0x4D, 0x89, 0x4B, 0x20,
-            0x53, 0x55, 0x56, 0x57, 0x41, 0x56,
-            0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00,
-            0x48, 0x8B, 0x05, ?, ?, ?, ?,
-            0x48, 0x33, 0xC4,
-            0x48, 0x89, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00,
-            0x4C, 0x63, 0x31, 0x4D, 0x8D, 0x43, 0x18
-        ],
-        stolen_len: 15,
-    };
-
-    /// C `opus_encode_float(st, pcm, frame_size, data, max_data_bytes) -> i32`
-    /// Prologue (15 bytes): `mov [rsp+8], rbx; mov [rsp+0x10], rbp; mov [rsp+0x18], rsi` (no RIP-rel).
-    pub const OPUS_ENCODE_FLOAT: Signature = Signature {
-        name: "opus_encode_float",
-        pattern: aob![
-            0x48, 0x89, 0x5C, 0x24, 0x08,
-            0x48, 0x89, 0x6C, 0x24, 0x10,
-            0x48, 0x89, 0x74, 0x24, 0x18,
-            0x57, 0x48, 0x83, 0xEC, 0x70,
-            0x41, 0x8B, 0xD8, 0x48, 0x8B, 0xFA,
-            0x44, 0x8B, 0x81, 0x94, 0x00, 0x00, 0x00,
-            0x48, 0x8B, 0xF1,
-            0x8B, 0x91, 0xA0, 0x00, 0x00, 0x00,
-            0x49, 0x8B, 0xE9, 0x8B, 0xCB,
-            0xE8, ?, ?, ?, ?,
-            0xC7, 0x44, 0x24, 0x60, 0x01, 0x00, 0x00, 0x00
-        ],
-        stolen_len: 15,
-    };
-
-    /// `VoiceProcessingStage::configure(out, self, capture_channels, sample_rate_hz) -> out`
-    /// Offset `+0x67b` inside `self` (RDX) is `multi_channel_capture: bool`;
-    /// offset `+0x67e` is `collapse_to_mono: bool` (forces `AudioBuffer.num_active_channels = 1` every frame).
-    /// Prologue (19 bytes): `push rbp..rbx; sub rsp, 0xa8` (no RIP-rel).
-    pub const VOICE_PROCESSING_CONFIGURE: Signature = Signature {
-        name: "VoiceProcessingStage::configure",
-        pattern: aob![
-            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
-            0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00,
-            0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
-            0x48, 0xC7, 0x45, 0x20, 0xFE, 0xFF, 0xFF, 0xFF,
-            0x45, 0x89, 0xCE, 0x4D, 0x89, 0xC4, 0x49, 0x89, 0xD5, 0x48, 0x89, 0xCB,
-            0x48, 0x8B, 0x92, 0x30, 0x06, 0x00, 0x00,
-            0x49, 0x8B, 0x8D, 0x40, 0x06, 0x00, 0x00
-        ],
-        stolen_len: 19,
-    };
-
-    /// `AudioProcessing::process_capture(out, self, samples_ptr, samples_len, meta) -> out`
-    /// Offset `+0x488` inside `self` (RDX) is `capture_channels: usize`.
-    /// Prologue (19 bytes): `push r15..rbx; sub rsp, 0x588` (no RIP-rel).
-    pub const APM_PROCESS_CAPTURE: Signature = Signature {
-        name: "AudioProcessing::process_capture",
-        pattern: aob![
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
-            0x48, 0x81, 0xEC, 0x88, 0x05, 0x00, 0x00,
-            0x44, 0x0F, 0x29, 0xB4, 0x24, 0x70, 0x05, 0x00, 0x00,
-            0x44, 0x0F, 0x29, 0xAC, 0x24, 0x60, 0x05, 0x00, 0x00,
-            0x44, 0x0F, 0x29, 0xA4, 0x24, 0x50, 0x05, 0x00, 0x00
-        ],
-        stolen_len: 19,
-    };
-
-    /// `AudioDeviceManager::open_device(this: *mut u8, dir: u8)`
-    /// Offset `+0x748` is `capture_format.sample_rate: u32` (48000);
-    /// offset `+0x74c` is `capture_format.channels: u16` (default 1 -> forced to 2 for stereo).
-    /// Prologue (19 bytes): `push rbp..rbx; sub rsp, 0x188` (no RIP-rel).
-    pub const AUDIO_DEV_OPEN_DEVICE: Signature = Signature {
-        name: "AudioDeviceManager::open_device",
-        pattern: aob![
-            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
-            0x48, 0x81, 0xEC, 0x88, 0x01, 0x00, 0x00,
-            0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
-            0x48, 0xC7, 0x85, 0x00, 0x01, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF,
-            0x40, 0x88, 0xD6, 0x48, 0x89, 0xCB, 0x0F, 0xB6, 0xC2,
-            0x8B, 0xBC, 0xC1, 0x48, 0x07, 0x00, 0x00,
-            0x0F, 0xB7, 0x84, 0xC1, 0x4C, 0x07, 0x00, 0x00
-        ],
-        stolen_len: 19,
-    };
-
-    /// `AudioDeviceManager::reopen_device(this: *mut u8, dir: u8, a3: usize, a4: usize)`
-    /// Reads the same `capture_format` at `+0x748/+0x74c` when reopening a capture stream.
-    /// Prologue (19 bytes): `push rbp..rbx; sub rsp, 0x128` (no RIP-rel).
-    pub const AUDIO_DEV_REOPEN_DEVICE: Signature = Signature {
-        name: "AudioDeviceManager::reopen_device",
-        pattern: aob![
-            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
-            0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
-            0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
-            0x48, 0xC7, 0x85, 0xA0, 0x00, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF,
-            0x4C, 0x89, 0x8D, 0x90, 0x00, 0x00, 0x00,
-            0x4C, 0x89, 0x85, 0x88, 0x00, 0x00, 0x00,
-            0x88, 0xD3, 0x48, 0x89, 0xCE, 0x48, 0x81, 0xC1, 0xB0, 0x03, 0x00, 0x00
-        ],
-        stolen_len: 19,
-    };
-
-    pub const ALL: &[Signature] = &[
-        CONN_SET_CODECS,
-        OPUS_ENCODER_NEW,
-        OPUS_ENCODER_CREATE,
-        OPUS_ENCODER_CTL,
-        OPUS_ENCODE_FLOAT,
-        VOICE_PROCESSING_CONFIGURE,
-        APM_PROCESS_CAPTURE,
-        AUDIO_DEV_OPEN_DEVICE,
-        AUDIO_DEV_REOPEN_DEVICE,
+    // 4. opus_encode_float (lives right before opus_encoder_ctl in libopus; verify +0x60 = 1)
+    let mut opus_encode_float = None;
+    let enc_prol = &[
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+        0x57, 0x48, 0x83, 0xEC, 0x70,
     ];
+    let enc_marker = &[0xC7, 0x44, 0x24, 0x60, 0x01, 0x00, 0x00, 0x00];
+    if let Some(ctl_rva) = opus_encoder_ctl {
+        let ctl_off = ctl_rva - text_rva;
+        let lo = ctl_off.saturating_sub(0x400);
+        if let Some(rel) = find_subslice(&text[lo..ctl_off], enc_prol) {
+            let cand = lo + rel;
+            if cand + 0x50 <= text.len()
+                && find_subslice(&text[cand..cand + 0x50], enc_marker).is_some()
+            {
+                opus_encode_float = Some(text_rva + cand);
+            }
+        }
+    }
+    if opus_encode_float.is_none() {
+        let mut off = 0usize;
+        let mut hits = Vec::new();
+        while off + 0x50 <= text.len() {
+            if let Some(rel) = find_subslice(&text[off..], enc_prol) {
+                let p = off + rel;
+                if p + 0x50 <= text.len()
+                    && find_subslice(&text[p..p + 0x50], enc_marker).is_some()
+                {
+                    hits.push(text_rva + p);
+                }
+                off = p + enc_prol.len();
+            } else {
+                break;
+            }
+        }
+        if hits.len() == 1 {
+            opus_encode_float = Some(hits[0]);
+        }
+    }
+
+    // Fallback for opus_encoder_ctl & opus_encoder_create directly adjacent to opus_encode_float
+    if let Some(enc_rva) = opus_encode_float {
+        let enc_off = enc_rva - text_rva;
+        if opus_encoder_ctl.is_none() {
+            let hi = (enc_off + 0x200).min(text.len());
+            if let Some(rel) = find_subslice(&text[enc_off..hi], &[0x89, 0x54, 0x24, 0x10]) {
+                opus_encoder_ctl = Some(text_rva + enc_off + rel);
+            }
+        }
+        if opus_encoder_create.is_none() {
+            let lo = enc_off.saturating_sub(0x600);
+            if let Some(rel) =
+                find_subslice(&text[lo..enc_off], &[0x81, 0xF9, 0x80, 0xBB, 0x00, 0x00])
+            {
+                let cmp_off = lo + rel;
+                let fn_off = walk_back_to_prologue(text, cmp_off, 0x38, &[0x48, 0x8B, 0xC4])
+                    .or_else(|| {
+                        walk_back_to_prologue(
+                            text,
+                            cmp_off,
+                            0x38,
+                            &[0x48, 0x89, 0x5C, 0x24, 0x08],
+                        )
+                    });
+                if let Some(fo) = fn_off {
+                    opus_encoder_create = Some(text_rva + fo);
+                }
+            }
+        }
+    }
+
+    // 5. Conn::set_codecs (`[rdx+0x28]`, `[rdx+0x30]`, `lea rcx, [rdx+0x38]`, `shl <reg>, 5`)
+    //    Order- and register-independent across Beta 0.1.x, Stable 2.0, and Canary 2.0.101441+.
+    let mut conn_hits = Vec::new();
+    let mut pos = 0usize;
+    while pos + 0x40 <= text.len() {
+        if let Some(rel) = find_subslice(&text[pos..], &[0x48, 0x8D, 0x4A, 0x38]) {
+            let p = pos + rel;
+            let win = &text[p.saturating_sub(24)..p.saturating_add(44).min(text.len())];
+            let has_load_28 = win.windows(4).any(|w| {
+                (w[0] == 0x48 || w[0] == 0x4C)
+                    && w[1] == 0x8B
+                    && (w[2] & 0xC7) == 0x42
+                    && w[3] == 0x28
+            });
+            let has_load_30 = has_load_28
+                && win.windows(4).any(|w| {
+                    (w[0] == 0x48 || w[0] == 0x4C)
+                        && w[1] == 0x8B
+                        && (w[2] & 0xC7) == 0x42
+                        && w[3] == 0x30
+                });
+            let has_shl5 = has_load_30
+                && win.windows(4).any(|w| {
+                    (w[0] == 0x48 || w[0] == 0x49)
+                        && w[1] == 0xC1
+                        && (0xE0..=0xE7).contains(&w[2])
+                        && w[3] == 0x05
+                });
+            if has_shl5 {
+                if let Some(fn_off) = walk_back_to_prologue(
+                    text,
+                    p,
+                    0x60,
+                    &[
+                        0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+                        0x48, 0x81, 0xEC,
+                    ],
+                ) {
+                    if let (Some(&b1), Some(&b2)) = (text.get(fn_off + 16), text.get(fn_off + 17)) {
+                        if (0x01..=0x04).contains(&b1) && b2 == 0x00 {
+                            conn_hits.push(text_rva + fn_off);
+                        }
+                    }
+                }
+            }
+            pos = p + 4;
+        } else {
+            break;
+        }
+    }
+    conn_hits.dedup();
+    let conn_set_codecs = if conn_hits.len() == 1 {
+        Some(conn_hits[0])
+    } else {
+        None
+    };
+
+    // 6. VoiceProcessingStage::configure (`mov rdx, [rdx+0x630]` + `+0x67b` + `+0x67e`)
+    let mut vp_hits = Vec::new();
+    pos = 0;
+    while pos + 0x70 <= text.len() {
+        if let Some(rel) = find_subslice(&text[pos..], &[0x48, 0x8B, 0x92, 0x30, 0x06, 0x00, 0x00])
+        {
+            let p = pos + rel;
+            let win = &text[p..p.saturating_add(0x70).min(text.len())];
+            if find_subslice(win, &[0x7B, 0x06, 0x00, 0x00]).is_some()
+                && find_subslice(win, &[0x7E, 0x06, 0x00, 0x00]).is_some()
+            {
+                if let Some(fn_off) = walk_back_to_prologue(text, p, 0x50, &[0x55, 0x41, 0x57]) {
+                    vp_hits.push(text_rva + fn_off);
+                }
+            }
+            pos = p + 7;
+        } else {
+            break;
+        }
+    }
+    vp_hits.dedup();
+    let voice_proc_configure = if vp_hits.len() == 1 {
+        Some(vp_hits[0])
+    } else {
+        None
+    };
+
+    // 7. AudioProcessing::process_capture (`mov reg, [rdx+0x488]` + `imul 0x1e0`)
+    let mut apm_hits = Vec::new();
+    pos = 0;
+    while pos + 0x50 <= text.len() {
+        if let Some(rel) = find_subslice(&text[pos..], &[0x88, 0x04, 0x00, 0x00]) {
+            let p = pos + rel;
+            if p >= 3 && text[p - 3] == 0x4C && text[p - 2] == 0x8B {
+                let win = &text[p..p.saturating_add(48).min(text.len())];
+                if find_subslice(win, &[0xE0, 0x01, 0x00, 0x00]).is_some() {
+                    if let Some(fn_off) = walk_back_to_prologue(
+                        text,
+                        p,
+                        0x80,
+                        &[
+                            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+                        ],
+                    ) {
+                        apm_hits.push(text_rva + fn_off);
+                    }
+                }
+            }
+            pos = p + 4;
+        } else {
+            break;
+        }
+    }
+    apm_hits.dedup();
+    let apm_process_capture = if apm_hits.len() == 1 {
+        Some(apm_hits[0])
+    } else {
+        None
+    };
+
+    // 8. AudioDeviceManager::open_device (`movzx eax, dl` + capture_format sr/ch loads)
+    let mut open_hits: Vec<(usize, usize, usize)> = Vec::new();
+    pos = 0;
+    while pos + 24 <= text.len() {
+        if let Some(rel) = find_subslice(&text[pos..], &[0x0F, 0xB6, 0xC2]) {
+            let p = pos + rel;
+            let win = &text[p + 3..p.saturating_add(24).min(text.len())];
+            // Beta: `8B BC C1 48 07 00 00 | 0F B7 84 C1 4C 07 00 00`
+            // 2.0:  `C1 E0 03 | 8B BC 01 38 07 00 00 | 0F B7 9C 01 3C 07 00 00`
+            if let Some(m8b) = find_subslice(win, &[0x8B, 0xBC]) {
+                if m8b + 15 <= win.len()
+                    && win[m8b + 7] == 0x0F
+                    && win[m8b + 8] == 0xB7
+                    && win[m8b + 10] == win[m8b + 2]
+                {
+                    let sr_off = u32::from_le_bytes([
+                        win[m8b + 3],
+                        win[m8b + 4],
+                        win[m8b + 5],
+                        win[m8b + 6],
+                    ]) as usize;
+                    let ch_off = u32::from_le_bytes([
+                        win[m8b + 11],
+                        win[m8b + 12],
+                        win[m8b + 13],
+                        win[m8b + 14],
+                    ]) as usize;
+                    if (0x600..=0x900).contains(&sr_off) && ch_off == sr_off + 4 {
+                        if let Some(fn_off) = walk_back_to_prologue(
+                            text,
+                            p,
+                            0x50,
+                            &[
+                                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
+                                0x53,
+                            ],
+                        ) {
+                            open_hits.push((text_rva + fn_off, sr_off, ch_off));
+                        }
+                    }
+                }
+            }
+            pos = p + 3;
+        } else {
+            break;
+        }
+    }
+    open_hits.dedup_by_key(|x| x.0);
+    let (audio_dev_open, capture_sr_off, capture_ch_off) = if open_hits.len() == 1 {
+        (Some(open_hits[0].0), open_hits[0].1, open_hits[0].2)
+    } else {
+        (None, 0x748, 0x74c)
+    };
+
+    // 9. AudioDeviceManager::reopen_device
+    let mut audio_dev_reopen = {
+        let h = scan_aob(text, PAT_BETA_REOPEN_DEV);
+        if h.len() == 1 {
+            Some(text_rva + h[0])
+        } else {
+            None
+        }
+    };
+    if audio_dev_reopen.is_none() {
+        if let Some(open_rva) = audio_dev_open {
+            let open_off = open_rva - text_rva;
+            let lo = open_off.saturating_sub(0x40000);
+            let mut cands = Vec::new();
+            for i in lo..open_off.saturating_sub(5) {
+                if text[i] == 0xE8 {
+                    let rel =
+                        i32::from_le_bytes([text[i + 1], text[i + 2], text[i + 3], text[i + 4]]);
+                    let dst = (((text_rva + i) as isize)
+                        .wrapping_add(5)
+                        .wrapping_add(rel as isize)) as usize;
+                    if dst == open_rva {
+                        if let Some(fn_off) = walk_back_to_prologue(
+                            text,
+                            i,
+                            0x800,
+                            &[
+                                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
+                                0x53, 0x48, 0x81, 0xEC, 0x48, 0x01, 0x00, 0x00,
+                            ],
+                        ) {
+                            if fn_off + 0x40 <= text.len()
+                                && find_subslice(
+                                    &text[fn_off..fn_off + 0x40],
+                                    &[0x89, 0xD3, 0x48, 0x89, 0xCE],
+                                )
+                                .is_some()
+                            {
+                                cands.push(text_rva + fn_off);
+                            }
+                        }
+                    }
+                }
+            }
+            cands.dedup();
+            if cands.len() == 1 {
+                audio_dev_reopen = Some(cands[0]);
+            }
+        }
+    }
+
+    ResolvedStereo {
+        opus_encoder_ctl,
+        opus_encode_float,
+        opus_encoder_create,
+        opus_encoder_new,
+        conn_set_codecs,
+        voice_proc_configure,
+        apm_process_capture,
+        audio_dev_open,
+        audio_dev_reopen,
+        capture_sr_off,
+        capture_ch_off,
+    }
 }
 
 /// Minimum and maximum microphone gain boost in decibels.
@@ -547,5 +973,50 @@ mod tests {
         let data = [0x10, 0x20, 0x30, 0xAA, 0x40, 0x50, 0x20, 0x30, 0xBB, 0x40];
         let pat = [Some(0x20), Some(0x30), None, Some(0x40)];
         assert_eq!(scan_aob(&data, &pat), vec![1, 6]);
+    }
+
+    #[test]
+    fn prologue_stolen_len_decoder() {
+        // 19B prologue: push rbp..rbx (12B) + sub rsp, 0x208 (7B)
+        let p19 = [
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+            0x48, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00, 0x90,
+        ];
+        assert_eq!(calc_stolen_len(&p19), Some(19));
+
+        // 15B prologue: mov [rsp+0x10], edx (4) + mov r11, rsp (3) + mov [r11+0x18], r8 (4) + mov [r11+0x20], r9 (4)
+        let p15 = [
+            0x89, 0x54, 0x24, 0x10, 0x4C, 0x8B, 0xDC, 0x4D, 0x89, 0x43, 0x18, 0x4D, 0x89, 0x4B,
+            0x20, 0x53,
+        ];
+        assert_eq!(calc_stolen_len(&p15), Some(15));
+
+        // RIP-relative mov rax, [rip+0x1234] must be rejected
+        let rip_rel = [0x48, 0x8B, 0x05, 0x34, 0x12, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        assert_eq!(calc_stolen_len(&rip_rel), None);
+
+        // 14B Phoenix 2.0 opus_encoder_ctl prologue
+        let p14 = [
+            0x89, 0x54, 0x24, 0x10, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x4C, 0x89, 0x4C, 0x24, 0x20,
+            0x53,
+        ];
+        assert_eq!(calc_stolen_len(&p14), Some(14));
+
+        // 17B Phoenix 2.0 VoiceProcessingStage::configure prologue
+        let p17 = [
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB0,
+            0x01, 0x00, 0x00, 0x90,
+        ];
+        assert_eq!(calc_stolen_len(&p17), Some(17));
+    }
+
+    #[test]
+    fn fast_subslice_matches_edge_cases() {
+        let hay = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        assert_eq!(find_subslice(&hay, &[0x01, 0x02, 0x03, 0x04]), Some(0));
+        assert_eq!(find_subslice(&hay, &[0x05, 0x06, 0x07, 0x08]), Some(4));
+        assert_eq!(find_subslice(&hay, &[0x03, 0x04, 0x05, 0x06, 0x07]), Some(2));
+        assert_eq!(find_subslice(&hay, &[0x06, 0x07, 0x08]), Some(5));
+        assert_eq!(find_subslice(&hay, &[0x09, 0x0A, 0x0B, 0x0C]), None);
     }
 }

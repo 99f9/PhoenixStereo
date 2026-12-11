@@ -1,10 +1,10 @@
 //! Discord Phoenix Stereo Audio Hook DLL (`phoenix_stereo_hook.dll`).
 //!
-//! Hooks nine verified entry points inside `discord_media.exe` (or `Discord.exe` in
-//! `LIBDISCORD_MEDIA_MODE=in_process` mode) and hosts an optional native Discord-dark
-//! docked overlay UI owned by Discord Phoenix's main window:
-//!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x74c) 1 -> 2
-//!   2. `AudioDeviceManager::reopen_device` -> forces `capture_format.channels` (+0x74c) 1 -> 2
+//! Hooks nine verified entry points inside `discord_media_core.dll` (Official Discord Phoenix 2.0)
+//! or `Discord.exe` / `discord_media.exe` (Legacy Beta / out-of-process mode) and hosts an
+//! optional native Tokyo Night docked overlay UI owned by Discord Phoenix's main window:
+//!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x73c / +0x74c) 1 -> 2
+//!   2. `AudioDeviceManager::reopen_device` -> forces `capture_format.channels` (+0x73c / +0x74c) 1 -> 2
 //!   3. `Conn::set_codecs`                  -> forces `selection.stereo_send = true` (+0x58)
 //!   4. `OpusEncoder::new`                  -> guarantees stereo (2ch + OPUS_APPLICATION_AUDIO)
 //!   5. `opus_encoder_create`               -> applies bitrate/CBR/CELT/Music/Fullband/DTX/C10/24-bit
@@ -26,12 +26,65 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_stereo_shared::{
-    opus, parse_pe64_text, scan_aob, sigs,
-    updater::{self, UpdateCheckResult, UpdateInfo},
-    Signature, StereoConfig,
+    calc_stolen_len, opus, parse_pe64_text, resolve_stereo_hooks,
+    updater::{self, UpdateCheckResult, UpdateImportance, UpdateInfo},
+    ResolvedStereo, StereoConfig,
 };
 use trampoline::InlineHook;
 use win32::*;
+
+// ---------------------------------------------------------------------------
+// Lock-free hot audio config (zero Mutex locks on real-time audio threads)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct HotConfig {
+    enabled: bool,
+    cbr: bool,
+    force_celt: bool,
+    music_signal: bool,
+    fullband: bool,
+    disable_dtx: bool,
+    apm_stereo_guard: bool,
+    verbose_stats: bool,
+    complexity: u8,
+    lsb_depth: u8,
+}
+
+impl HotConfig {
+    fn pack(cfg: &StereoConfig) -> u64 {
+        let mut bits = 0u64;
+        if cfg.enabled { bits |= 1 << 0; }
+        if cfg.cbr { bits |= 1 << 1; }
+        if cfg.force_celt { bits |= 1 << 2; }
+        if cfg.music_signal { bits |= 1 << 3; }
+        if cfg.fullband { bits |= 1 << 4; }
+        if cfg.disable_dtx { bits |= 1 << 5; }
+        if cfg.apm_stereo_guard { bits |= 1 << 6; }
+        if cfg.verbose_stats { bits |= 1 << 7; }
+        bits |= ((cfg.complexity.min(10) as u64) & 0xFF) << 8;
+        bits |= ((cfg.lsb_depth.clamp(8, 24) as u64) & 0xFF) << 16;
+        bits
+    }
+
+    #[inline]
+    fn load() -> Self {
+        let bits = HOT_CFG.load(Ordering::Relaxed);
+        let locked = CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed);
+        Self {
+            enabled: ((bits & (1 << 0)) != 0) && !locked,
+            cbr: (bits & (1 << 1)) != 0,
+            force_celt: (bits & (1 << 2)) != 0,
+            music_signal: (bits & (1 << 3)) != 0,
+            fullband: (bits & (1 << 4)) != 0,
+            disable_dtx: (bits & (1 << 5)) != 0,
+            apm_stereo_guard: (bits & (1 << 6)) != 0,
+            verbose_stats: (bits & (1 << 7)) != 0,
+            complexity: ((bits >> 8) & 0xFF) as u8,
+            lsb_depth: ((bits >> 16) & 0xFF) as u8,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Global hook state & live telemetry atomics
@@ -39,6 +92,12 @@ use win32::*;
 
 static DLL_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WAITING_FOR_MEDIA: AtomicBool = AtomicBool::new(false);
+static HOOK_CONFLICT: AtomicBool = AtomicBool::new(false);
+static CRITICAL_UPDATE_LOCK: AtomicBool = AtomicBool::new(false);
+static HOOKS_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+static ENCODER_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 static ORIG_CONN_SET_CODECS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_OPUS_ENCODER_NEW: AtomicUsize = AtomicUsize::new(0);
@@ -50,6 +109,10 @@ static ORIG_APM_PROCESS_CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_OPEN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_REOPEN: AtomicUsize = AtomicUsize::new(0);
 
+// Auto-extracted `AudioDeviceManager` capture_format offsets (0x738/0x73c on 2.0, 0x748/0x74c on Beta)
+static CAPTURE_SR_OFF: AtomicUsize = AtomicUsize::new(0x748);
+static CAPTURE_CH_OFF: AtomicUsize = AtomicUsize::new(0x74c);
+
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -57,8 +120,11 @@ static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 // Config generation counter for lock-free live mid-call Opus CTL updates on the audio thread
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
 static LAST_APPLIED_GEN: AtomicU64 = AtomicU64::new(0);
+// Default packed bits: all audio toggles on, verbose off, complexity=10, lsb_depth=24
+static HOT_CFG: AtomicU64 = AtomicU64::new(0x0018_0A7F);
 // Lock-free linear gain multiplier for built-in dB volume booster (1.0 = 0 dB)
 static GAIN_MULT_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+static LAST_APPLIED_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
 #[inline]
 fn db_to_linear(db: i16) -> f32 {
@@ -70,17 +136,21 @@ fn db_to_linear(db: i16) -> f32 {
 }
 
 #[inline]
-fn soft_limit(v: f32) -> f32 {
+fn soft_limit(v: f32) -> (f32, bool) {
     let a = v.abs();
     if a <= 0.985 {
-        v
+        (v, false)
     } else {
-        v.signum() * (0.985 + 0.015 * ((a - 0.985) / 0.015).tanh())
+        (
+            v.signum() * (0.985 + 0.015 * ((a - 0.985) / 0.015).tanh()),
+            true,
+        )
     }
 }
 
 // Live telemetry read by the overlay UI timer (lock-free)
 static LAST_ENCODE_TICK: AtomicU64 = AtomicU64::new(0);
+static LAST_CLIP_TICK: AtomicU64 = AtomicU64::new(0);
 static LAST_PEAK_L: AtomicU32 = AtomicU32::new(0);
 static LAST_PEAK_R: AtomicU32 = AtomicU32::new(0);
 static LAST_CAPTURE_CH: AtomicU32 = AtomicU32::new(0);
@@ -92,6 +162,7 @@ static INSTALLED_HOOKS: OnceLock<Mutex<Vec<InlineHook>>> = OnceLock::new();
 static DLL_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 static CONFIG_CACHE: OnceLock<Mutex<StereoConfig>> = OnceLock::new();
+static LAST_INI_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
 static UPDATE_INFO: OnceLock<UpdateInfo> = OnceLock::new();
 static UPDATE_READY: AtomicBool = AtomicBool::new(false);
 
@@ -142,6 +213,19 @@ fn init_dll_dir(hmodule: HMODULE) -> PathBuf {
     std::env::temp_dir()
 }
 
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+fn rotate_log_if_large() {
+    let _guard = LOG_LOCK.lock();
+    let Some(dir) = DLL_DIR.get() else { return };
+    let path = dir.join("phoenix_stereo.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+}
+
 fn log_line(msg: &str) {
     let _guard = LOG_LOCK.lock();
     let dir = match DLL_DIR.get() {
@@ -159,22 +243,49 @@ fn log_line(msg: &str) {
     }
 }
 
-fn reload_config() -> StereoConfig {
-    let mut cfg = StereoConfig::default();
+fn publish_hot_config(cfg: &StereoConfig) {
+    HOT_CFG.store(HotConfig::pack(cfg), Ordering::Release);
+    GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
+}
+
+/// Reloads `phoenix_stereo.ini` only when its modification timestamp has changed on disk
+/// (avoids redundant disk I/O during rapid voice-connect hook sequences while still
+/// honoring live edits from external CLI runs).
+fn reload_config(force: bool) -> StereoConfig {
     if let Some(dir) = DLL_DIR.get() {
         let path = dir.join("phoenix_stereo.ini");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            cfg = StereoConfig::from_ini(&text);
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let should_read = force || {
+            let guard = LAST_INI_MTIME.lock().ok();
+            match guard {
+                Some(g) => *g != mtime,
+                None => true,
+            }
+        };
+
+        if !should_read {
+            return get_config();
         }
-    }
-    GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
-    let lock = CONFIG_CACHE.get_or_init(|| Mutex::new(cfg.clone()));
-    if let Ok(mut guard) = lock.lock() {
-        if *guard != cfg {
-            *guard = cfg.clone();
-            CONFIG_GEN.fetch_add(1, Ordering::Release);
+
+        let cfg = std::fs::read_to_string(&path)
+            .map(|t| StereoConfig::from_ini(&t))
+            .unwrap_or_default();
+        if let Ok(mut g) = LAST_INI_MTIME.lock() {
+            *g = mtime;
         }
+        publish_hot_config(&cfg);
+        let lock = CONFIG_CACHE.get_or_init(|| Mutex::new(cfg.clone()));
+        if let Ok(mut guard) = lock.lock() {
+            if *guard != cfg {
+                *guard = cfg.clone();
+                CONFIG_GEN.fetch_add(1, Ordering::Release);
+            }
+        }
+        return cfg;
     }
+
+    let cfg = StereoConfig::default();
+    publish_hot_config(&cfg);
     cfg
 }
 
@@ -185,6 +296,16 @@ pub(crate) fn get_config() -> StereoConfig {
         }
     }
     StereoConfig::default()
+}
+
+/// Lock-free live gain preview while dragging the slider (zero disk I/O, zero log spam).
+pub(crate) fn apply_gain_live(gain_db: i16) {
+    GAIN_MULT_BITS.store(db_to_linear(gain_db).to_bits(), Ordering::Release);
+    if let Some(lock) = CONFIG_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.gain_db = gain_db;
+        }
+    }
 }
 
 pub(crate) fn update_config(cfg: StereoConfig) {
@@ -205,11 +326,17 @@ pub(crate) fn update_config(cfg: StereoConfig) {
         *guard = cfg.clone();
     }
 
-    GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
+    publish_hot_config(&cfg);
 
     if let Some(dir) = DLL_DIR.get() {
         let path = dir.join("phoenix_stereo.ini");
-        let _ = std::fs::write(path, cfg.to_ini());
+        if std::fs::write(&path, cfg.to_ini()).is_ok() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if let Ok(mut g) = LAST_INI_MTIME.lock() {
+                    *g = meta.modified().ok();
+                }
+            }
+        }
     }
 
     if changed_ctl {
@@ -244,12 +371,38 @@ pub(crate) fn available_update() -> Option<UpdateInfo> {
 unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
     match updater::check_for_update() {
         UpdateCheckResult::UpdateAvailable(info) => {
-            log_line(&format!(
-                "Update available: {} -> {} ({})",
-                info.current_version, info.latest_version, info.release_url
-            ));
-            let _ = UPDATE_INFO.set(info);
-            UPDATE_READY.store(true, Ordering::Release);
+            let note = info
+                .message
+                .as_deref()
+                .map(|m| format!(" | note: {m}"))
+                .unwrap_or_default();
+            match info.importance {
+                UpdateImportance::Hotfix => {
+                    // Hotfix / early fix: completely silent in the overlay UI.
+                    log_line(&format!(
+                        "Update available [HOTFIX - silent in UI]: {} -> {} ({}){note}",
+                        info.current_version, info.latest_version, info.release_url
+                    ));
+                }
+                UpdateImportance::Critical => {
+                    CRITICAL_UPDATE_LOCK.store(true, Ordering::Release);
+                    CONFIG_GEN.fetch_add(1, Ordering::Release);
+                    log_line(&format!(
+                        "CRITICAL UPDATE REQUIRED: {} -> {} ({}){note} - stereo disabled until updated",
+                        info.current_version, info.latest_version, info.release_url
+                    ));
+                    let _ = UPDATE_INFO.set(info);
+                    UPDATE_READY.store(true, Ordering::Release);
+                }
+                UpdateImportance::Recommended => {
+                    log_line(&format!(
+                        "Update available [RECOMMENDED]: {} -> {} ({}){note}",
+                        info.current_version, info.latest_version, info.release_url
+                    ));
+                    let _ = UPDATE_INFO.set(info);
+                    UPDATE_READY.store(true, Ordering::Release);
+                }
+            }
         }
         UpdateCheckResult::UpToDate => {
             log_line(&format!(
@@ -270,9 +423,12 @@ unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
 pub(crate) fn read_telemetry() -> ui::TelemetrySnapshot {
     let now = unsafe { GetTickCount64() };
     let last_tick = LAST_ENCODE_TICK.load(Ordering::Acquire);
+    let last_clip = LAST_CLIP_TICK.load(Ordering::Acquire);
     let active = last_tick != 0 && now.saturating_sub(last_tick) < 1200;
+    let clipping = active && last_clip != 0 && now.saturating_sub(last_clip) < 400;
     ui::TelemetrySnapshot {
         active,
+        clipping,
         true_stereo: LAST_TRUE_STEREO.load(Ordering::Relaxed),
         capture_ch: LAST_CAPTURE_CH.load(Ordering::Relaxed),
         frame_bytes: LAST_FRAME_BYTES.load(Ordering::Relaxed),
@@ -280,6 +436,11 @@ pub(crate) fn read_telemetry() -> ui::TelemetrySnapshot {
         peak_l: f32::from_bits(LAST_PEAK_L.load(Ordering::Relaxed)),
         peak_r: f32::from_bits(LAST_PEAK_R.load(Ordering::Relaxed)),
         apm_restored: APM_RESTORED_COUNT.load(Ordering::Relaxed),
+        hooks_active: HOOKS_ACTIVE_COUNT.load(Ordering::Relaxed),
+        hooks_total: ResolvedStereo::TOTAL_HOOKS as u32,
+        waiting_media: WAITING_FOR_MEDIA.load(Ordering::Relaxed),
+        hook_conflict: HOOK_CONFLICT.load(Ordering::Relaxed),
+        encoder_epoch: ENCODER_EPOCH.load(Ordering::Acquire),
     }
 }
 
@@ -323,65 +484,61 @@ type FnAudioDevReopen =
 // Shared Opus CTL applier (used at encoder creation AND live mid-call)
 // ---------------------------------------------------------------------------
 
-unsafe fn apply_opus_ctls(ctl: FnOpusEncoderCtl, st: *mut c_void, cfg: &StereoConfig) -> String {
-    let mut s = String::new();
+unsafe fn apply_opus_ctls(ctl: FnOpusEncoderCtl, st: *mut c_void, cfg: &HotConfig) -> String {
     let force_ch = if cfg.enabled { 2 } else { opus::OPUS_AUTO };
     let r_ch = unsafe { ctl(st, opus::OPUS_SET_FORCE_CHANNELS, force_ch, 0) };
-    s.push_str(&format!(
-        "force_ch={}({r_ch})",
-        if cfg.enabled { "2" } else { "auto" }
-    ));
 
-    let br = opus::FIXED_BITRATE_BPS as usize;
+    let br = if cfg.enabled {
+        opus::FIXED_BITRATE_BPS as usize
+    } else {
+        64_000
+    };
     let r_br = unsafe { ctl(st, opus::OPUS_SET_BITRATE, br, 0) };
-    s.push_str(&format!(" bitrate={br}({r_br})"));
 
-    let vbr = if cfg.cbr { 0 } else { 1 };
+    let vbr = if cfg.enabled && cfg.cbr { 0 } else { 1 };
     let r_vbr = unsafe { ctl(st, opus::OPUS_SET_VBR, vbr, 0) };
-    s.push_str(&format!(" cbr={}({r_vbr})", if cfg.cbr { 1 } else { 0 }));
 
-    let mode = if cfg.force_celt {
+    let mode = if cfg.enabled && cfg.force_celt {
         opus::MODE_CELT_ONLY
     } else {
         opus::OPUS_AUTO
     };
     let r_mode = unsafe { ctl(st, opus::OPUS_SET_FORCE_MODE, mode, 0) };
-    s.push_str(&format!(" celt={}({r_mode})", if cfg.force_celt { 1 } else { 0 }));
 
-    let sig = if cfg.music_signal {
+    let sig = if cfg.enabled && cfg.music_signal {
         opus::OPUS_SIGNAL_MUSIC
     } else {
         opus::OPUS_AUTO
     };
     let r_sig = unsafe { ctl(st, opus::OPUS_SET_SIGNAL, sig, 0) };
-    s.push_str(&format!(" music={}({r_sig})", if cfg.music_signal { 1 } else { 0 }));
 
-    let bw = if cfg.fullband {
+    let bw = if cfg.enabled && cfg.fullband {
         opus::OPUS_BANDWIDTH_FULLBAND
     } else {
         opus::OPUS_AUTO
     };
     let r_bw1 = unsafe { ctl(st, opus::OPUS_SET_MAX_BANDWIDTH, bw, 0) };
     let r_bw2 = unsafe { ctl(st, opus::OPUS_SET_BANDWIDTH, bw, 0) };
-    s.push_str(&format!(
-        " fullband={}({r_bw1},{r_bw2})",
-        if cfg.fullband { 1 } else { 0 }
-    ));
 
-    let dtx = if cfg.disable_dtx { 0 } else { 1 };
+    let dtx = if cfg.enabled && cfg.disable_dtx { 0 } else { 1 };
     let r_dtx = unsafe { ctl(st, opus::OPUS_SET_DTX, dtx, 0) };
-    s.push_str(&format!(" dtx={dtx}({r_dtx})"));
 
     let comp = cfg.complexity.min(10) as usize;
     let r_comp = unsafe { ctl(st, opus::OPUS_SET_COMPLEXITY, comp, 0) };
     let lsb = cfg.lsb_depth.clamp(8, 24) as usize;
     let r_lsb = unsafe { ctl(st, opus::OPUS_SET_LSB_DEPTH, lsb, 0) };
-    s.push_str(&format!(" comp={comp}({r_comp}) lsb={lsb}({r_lsb})"));
 
-    if cfg.force_celt {
-        let _ = unsafe { ctl(st, opus::OPUS_SET_INBAND_FEC, 0, 0) };
-    }
-    s
+    let fec = if cfg.enabled && cfg.force_celt { 0 } else { 1 };
+    let _ = unsafe { ctl(st, opus::OPUS_SET_INBAND_FEC, fec, 0) };
+
+    format!(
+        "force_ch={}({r_ch}) bitrate={br}({r_br}) cbr={}({r_vbr}) celt={}({r_mode}) music={}({r_sig}) fullband={}({r_bw1},{r_bw2}) dtx={dtx}({r_dtx}) comp={comp}({r_comp}) lsb={lsb}({r_lsb})",
+        if cfg.enabled { "2" } else { "auto" },
+        if vbr == 0 { 1 } else { 0 },
+        if mode == opus::MODE_CELT_ONLY { 1 } else { 0 },
+        if sig == opus::OPUS_SIGNAL_MUSIC { 1 } else { 0 },
+        if bw == opus::OPUS_BANDWIDTH_FULLBAND { 1 } else { 0 },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -395,8 +552,9 @@ unsafe extern "C" fn detour_conn_set_codecs(
     a4: usize,
     a5: u32,
 ) {
-    let cfg = reload_config();
-    if cfg.enabled && !selection.is_null() {
+    let cfg = reload_config(false);
+    ENCODER_EPOCH.fetch_add(1, Ordering::Release);
+    if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) && !selection.is_null() {
         // Offset +0x58 inside CodecSelection is `stereo_send: bool`.
         let stereo_ptr = unsafe { selection.add(0x58) };
         let prev = unsafe { *stereo_ptr };
@@ -421,8 +579,12 @@ unsafe extern "C" fn detour_opus_encoder_new(
     stereo_enum: u8,
     cfg_ptr: *const u8,
 ) -> *mut u8 {
-    let cfg = reload_config();
-    let effective = if cfg.enabled { 1 } else { stereo_enum };
+    let cfg = reload_config(false);
+    let effective = if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) {
+        1
+    } else {
+        stereo_enum
+    };
     log_line(&format!(
         "OpusEncoder::new: pt={pt} stereo_enum={stereo_enum} -> {effective} ({})",
         if effective == 1 { "2ch AUDIO" } else { "1ch VOIP" }
@@ -438,18 +600,23 @@ unsafe extern "C" fn detour_opus_encoder_create(
     application: i32,
     error: *mut i32,
 ) -> *mut c_void {
-    let cfg = reload_config();
+    let _ = reload_config(false);
+    let hot = HotConfig::load();
     let orig_create: FnOpusEncoderCreate =
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODER_CREATE.load(Ordering::Acquire)) };
     let st = unsafe { orig_create(fs, channels, application, error) };
 
-    if !st.is_null() && cfg.enabled && channels == 2 && fs == 48_000 {
+    if !st.is_null() {
+        ENCODER_EPOCH.fetch_add(1, Ordering::Release);
+    }
+
+    if !st.is_null() && hot.enabled && channels == 2 && fs == 48_000 {
         track_stereo_encoder(st);
         LAST_APPLIED_GEN.store(CONFIG_GEN.load(Ordering::Acquire), Ordering::Release);
         let orig_ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
         if orig_ctl_addr != 0 {
             let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(orig_ctl_addr) };
-            let applied = unsafe { apply_opus_ctls(ctl, st, &cfg) };
+            let applied = unsafe { apply_opus_ctls(ctl, st, &hot) };
             log_line(&format!(
                 "opus_encoder_create: st={st:?} fs={fs} ch={channels} app={application} -> {applied}"
             ));
@@ -472,8 +639,8 @@ unsafe extern "C" fn detour_opus_encoder_ctl(
     let orig_ctl: FnOpusEncoderCtl =
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire)) };
 
-    let cfg = get_config();
-    if cfg.enabled && is_tracked_stereo_encoder(st) {
+    let hot = HotConfig::load();
+    if hot.enabled && is_tracked_stereo_encoder(st) {
         match request {
             opus::OPUS_SET_BITRATE => {
                 let target = opus::FIXED_BITRATE_BPS as usize;
@@ -484,29 +651,29 @@ unsafe extern "C" fn detour_opus_encoder_ctl(
                     arg1 = target;
                 }
             }
-            opus::OPUS_SET_VBR if cfg.cbr => {
+            opus::OPUS_SET_VBR if hot.cbr => {
                 arg1 = 0;
             }
-            opus::OPUS_SET_DTX if cfg.disable_dtx => {
+            opus::OPUS_SET_DTX if hot.disable_dtx => {
                 arg1 = 0;
             }
             opus::OPUS_SET_FORCE_CHANNELS => {
                 arg1 = 2;
             }
-            opus::OPUS_SET_FORCE_MODE if cfg.force_celt => {
+            opus::OPUS_SET_FORCE_MODE if hot.force_celt => {
                 arg1 = opus::MODE_CELT_ONLY;
             }
-            opus::OPUS_SET_SIGNAL if cfg.music_signal => {
+            opus::OPUS_SET_SIGNAL if hot.music_signal => {
                 arg1 = opus::OPUS_SIGNAL_MUSIC;
             }
-            opus::OPUS_SET_MAX_BANDWIDTH | opus::OPUS_SET_BANDWIDTH if cfg.fullband => {
+            opus::OPUS_SET_MAX_BANDWIDTH | opus::OPUS_SET_BANDWIDTH if hot.fullband => {
                 arg1 = opus::OPUS_BANDWIDTH_FULLBAND;
             }
             opus::OPUS_SET_COMPLEXITY => {
-                arg1 = cfg.complexity.min(10) as usize;
+                arg1 = hot.complexity.min(10) as usize;
             }
             opus::OPUS_SET_LSB_DEPTH => {
-                arg1 = cfg.lsb_depth.clamp(8, 24) as usize;
+                arg1 = hot.lsb_depth.clamp(8, 24) as usize;
             }
             _ => {}
         }
@@ -521,19 +688,28 @@ unsafe extern "C" fn detour_voice_processing_configure(
     capture_channels: usize,
     sample_rate_enum: u8,
 ) -> *mut u8 {
-    let cfg = reload_config();
-    if cfg.enabled && !stage.is_null() {
-        let prev_67a = unsafe { *stage.add(0x67a) };
+    let cfg = reload_config(false);
+    if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) && !stage.is_null() {
         let prev_67b = unsafe { *stage.add(0x67b) };
-        let has_aec = unsafe { *(stage.add(0x640) as *const usize) } != 0;
-        if capture_channels >= 2 && prev_67b == 0 {
-            unsafe { *stage.add(0x67b) = 1 };
+        let prev_67e = unsafe { *stage.add(0x67e) };
+        if capture_channels >= 2 {
+            let mut changed = false;
+            if prev_67b == 0 {
+                unsafe { *stage.add(0x67b) = 1 };
+                changed = true;
+            }
+            if prev_67e != 0 {
+                unsafe { *stage.add(0x67e) = 0 };
+                changed = true;
+            }
+            if changed {
+                log_line(&format!(
+                    "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} | forced multi_channel_capture=1 collapse_mono=0 (was {prev_67b}/{prev_67e})"
+                ));
+            }
+        } else if prev_67b == 0 {
             log_line(&format!(
-                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} has_aec={has_aec} 0x67a={prev_67a} | forced multi_channel_capture 0 -> 1"
-            ));
-        } else {
-            log_line(&format!(
-                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} has_aec={has_aec} 0x67a={prev_67a} 0x67b={prev_67b}"
+                "VoiceProcessingStage::configure: ch={capture_channels} sr_enum={sample_rate_enum} collapse_mono={prev_67e} multi_ch={prev_67b}"
             ));
         }
     }
@@ -544,27 +720,29 @@ unsafe extern "C" fn detour_voice_processing_configure(
 
 unsafe fn force_capture_stereo_format(this: *mut u8, dir: u8, site: &str) {
     // dir == 0 is Capture (dir == 1 is Playback).
-    // +0x748 is capture_format.sample_rate (u32), +0x74c is capture_format.channels (u16).
+    // capture_format.sample_rate (u32) + capture_format.channels (u16) offsets are auto-extracted at init.
     if dir != 0 || this.is_null() {
         return;
     }
-    let cfg = reload_config();
-    if !cfg.enabled {
+    let cfg = reload_config(false);
+    if !cfg.enabled || CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) {
         return;
     }
-    let sr = unsafe { *(this.add(0x748) as *const u32) };
-    let ch_ptr = unsafe { this.add(0x74c) as *mut u16 };
+    let sr_off = CAPTURE_SR_OFF.load(Ordering::Relaxed);
+    let ch_off = CAPTURE_CH_OFF.load(Ordering::Relaxed);
+    let sr = unsafe { *(this.add(sr_off) as *const u32) };
+    let ch_ptr = unsafe { this.add(ch_off) as *mut u16 };
     let prev_ch = unsafe { *ch_ptr };
     if (8_000..=192_000).contains(&sr) && prev_ch == 1 {
         unsafe { *ch_ptr = 2 };
         LAST_CAPTURE_CH.store(2, Ordering::Relaxed);
         log_line(&format!(
-            "{site}(capture): forced capture_format channels 1 -> 2 (sr={sr} Hz)"
+            "{site}(capture): forced capture_format channels 1 -> 2 (sr={sr} Hz, off=+{ch_off:#x})"
         ));
     } else {
         LAST_CAPTURE_CH.store(prev_ch as u32, Ordering::Relaxed);
         log_line(&format!(
-            "{site}(capture): capture_format sr={sr} Hz ch={prev_ch}"
+            "{site}(capture): capture_format sr={sr} Hz ch={prev_ch} (off=+{ch_off:#x})"
         ));
     }
 }
@@ -623,23 +801,29 @@ unsafe extern "C" fn detour_apm_process_capture(
     let orig: FnApmProcessCapture =
         unsafe { core::mem::transmute(ORIG_APM_PROCESS_CAPTURE.load(Ordering::Acquire)) };
 
-    let cfg = get_config();
-    if !cfg.enabled || apm.is_null() || samples_ptr.is_null() {
+    // 100% lock-free hot path on the real-time capture thread.
+    let hot = HotConfig::load();
+    if !hot.enabled || apm.is_null() || samples_ptr.is_null() {
         return unsafe { orig(out, apm, samples_ptr, samples_len, meta) };
     }
 
     let capture_ch = unsafe { *(apm.add(0x488) as *const usize) };
-    LAST_CAPTURE_CH.store(capture_ch as u32, Ordering::Relaxed);
+    // 10ms @ 48kHz stereo = 960 floats; 20ms @ 48kHz stereo = 1920 floats.
+    // Checking `samples_len` guarantees stereo guard runs even on the very first call before
+    // `apm+0x488` catches up from 1 to 2.
+    let is_stereo_buf = samples_len == 960 || samples_len == 1920;
+    let effective_ch = if is_stereo_buf { 2 } else { capture_ch as u32 };
+    LAST_CAPTURE_CH.store(effective_ch, Ordering::Relaxed);
 
     let frame_idx = APM_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut raw_stereo = [0.0f32; 960];
-    let guard_stereo = cfg.apm_stereo_guard && capture_ch == 2 && samples_len == 960;
+    let mut raw_stereo = [0.0f32; 1920];
+    let guard_stereo = hot.apm_stereo_guard && is_stereo_buf;
     let mut in_metrics = (0.0f32, 0.0f32, 0.0f32);
 
     if guard_stereo {
-        let slice = unsafe { core::slice::from_raw_parts(samples_ptr, 960) };
-        raw_stereo.copy_from_slice(slice);
-        in_metrics = stereo_metrics(&raw_stereo);
+        let slice = unsafe { core::slice::from_raw_parts(samples_ptr, samples_len) };
+        raw_stereo[..samples_len].copy_from_slice(slice);
+        in_metrics = stereo_metrics(&raw_stereo[..samples_len]);
     }
 
     let ret = unsafe { orig(out, apm, samples_ptr, samples_len, meta) };
@@ -648,7 +832,7 @@ unsafe extern "C" fn detour_apm_process_capture(
     let mut restored = false;
 
     if guard_stereo {
-        let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, 960) };
+        let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
         out_metrics = stereo_metrics(out_slice);
         // If input had real L/R stereo separation and APM/Krisp collapsed it to dual-mono
         // while keeping the audio unmuted (above silence gate), restore the true stereo PCM.
@@ -656,28 +840,21 @@ unsafe extern "C" fn detour_apm_process_capture(
             && out_metrics.2 < in_metrics.2 * 0.05
             && (out_metrics.0 > 1e-5 || out_metrics.1 > 1e-5)
         {
-            out_slice.copy_from_slice(&raw_stereo);
+            out_slice.copy_from_slice(&raw_stereo[..samples_len]);
             restored = true;
             APM_RESTORED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    if (frame_idx == 0 && capture_ch != 2) || (cfg.verbose_stats && frame_idx % 300 == 0) {
+    if (frame_idx == 0 && effective_ch != 2) || (hot.verbose_stats && frame_idx % 300 == 0) {
         let restored_total = APM_RESTORED_COUNT.load(Ordering::Relaxed);
-        if capture_ch != 2 {
+        if effective_ch != 2 {
             log_line(&format!(
                 "APM [frame={frame_idx}]: WARNING capture_ch={capture_ch} len={samples_len} (Windows capture device is MONO; set to 2-channel 48000 Hz in Windows Sound Settings)"
             ));
         } else {
-            let vps_ptr = unsafe { *(apm.add(0x140) as *const *const u8) };
-            let krisp_active = unsafe { *(apm.add(0x160) as *const usize) } != 0;
-            let vps_collapse = if !vps_ptr.is_null() {
-                unsafe { *vps_ptr.add(0x67e) != 0 }
-            } else {
-                false
-            };
             log_line(&format!(
-                "APM [frame={frame_idx}]: ch=2 len={samples_len} vps_mono={vps_collapse} krisp={krisp_active} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total}",
+                "APM [frame={frame_idx}]: ch=2 (apm_ch={capture_ch}) len={samples_len} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total}",
                 in_metrics.0, in_metrics.1, in_metrics.2,
                 out_metrics.0, out_metrics.1, out_metrics.2
             ));
@@ -698,17 +875,17 @@ unsafe extern "C" fn detour_opus_encode_float(
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODE_FLOAT.load(Ordering::Acquire)) };
 
     let tracked = is_tracked_stereo_encoder(st);
+    let hot = HotConfig::load();
 
-    // Apply live UI/config edits directly on the audio thread owning `st` (lock-free check).
+    // Apply live UI/config edits directly on the audio thread owning `st` (100% lock-free).
     if tracked {
         let cfg_gen = CONFIG_GEN.load(Ordering::Acquire);
         if cfg_gen != LAST_APPLIED_GEN.load(Ordering::Relaxed) {
             LAST_APPLIED_GEN.store(cfg_gen, Ordering::Release);
             let orig_ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
             if orig_ctl_addr != 0 {
-                let cfg = get_config();
                 let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(orig_ctl_addr) };
-                let applied = unsafe { apply_opus_ctls(ctl, st, &cfg) };
+                let applied = unsafe { apply_opus_ctls(ctl, st, &hot) };
                 log_line(&format!("Live Opus update (mid-call): {applied}"));
             }
         }
@@ -718,16 +895,37 @@ unsafe extern "C" fn detour_opus_encode_float(
     let mut frame_idx = 0u64;
     let mut boosted_buf = [0.0f32; 5760];
     let mut effective_pcm = pcm;
+    let mut clipped_any = false;
 
     if tracked && !pcm.is_null() && frame_size > 0 && frame_size <= 2880 {
         frame_idx = OPUS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let sample_count = (frame_size as usize) * 2;
+        let frames = frame_size as usize;
+        let sample_count = frames * 2;
         let src = unsafe { core::slice::from_raw_parts(pcm, sample_count) };
-        let gain = f32::from_bits(GAIN_MULT_BITS.load(Ordering::Relaxed));
+        let target_gain = f32::from_bits(GAIN_MULT_BITS.load(Ordering::Relaxed));
+        let prev_gain = f32::from_bits(LAST_APPLIED_GAIN_BITS.load(Ordering::Relaxed));
+        let ramping = (target_gain - prev_gain).abs() > 1e-4;
 
-        let active_samples: &[f32] = if (gain - 1.0).abs() > 1e-4 {
-            for (dst, &s) in boosted_buf[..sample_count].iter_mut().zip(src.iter()) {
-                *dst = soft_limit(s * gain);
+        let active_samples: &[f32] = if ramping || (target_gain - 1.0).abs() > 1e-4 {
+            // Smooth per-frame linear gain ramp eliminates zipper clicks when dragging the slider.
+            let step = if ramping {
+                (target_gain - prev_gain) / (frames as f32)
+            } else {
+                0.0
+            };
+            let mut g = if ramping { prev_gain } else { target_gain };
+            for i in 0..frames {
+                g += step;
+                let (l, cl) = soft_limit(src[i * 2] * g);
+                let (r, cr) = soft_limit(src[i * 2 + 1] * g);
+                boosted_buf[i * 2] = l;
+                boosted_buf[i * 2 + 1] = r;
+                if cl || cr {
+                    clipped_any = true;
+                }
+            }
+            if ramping {
+                LAST_APPLIED_GAIN_BITS.store(target_gain.to_bits(), Ordering::Relaxed);
             }
             effective_pcm = boosted_buf.as_ptr();
             &boosted_buf[..sample_count]
@@ -738,26 +936,33 @@ unsafe extern "C" fn detour_opus_encode_float(
         metrics = stereo_metrics(active_samples);
         LAST_PEAK_L.store(metrics.0.to_bits(), Ordering::Relaxed);
         LAST_PEAK_R.store(metrics.1.to_bits(), Ordering::Relaxed);
-        // Only update stereo/dual-mono verdict when there is audible signal so silence doesn't flicker UI.
-        if metrics.0 > 1e-4 || metrics.1 > 1e-4 {
-            LAST_TRUE_STEREO.store(metrics.2 > 1e-4, Ordering::Relaxed);
+        let peak_max = metrics.0.max(metrics.1);
+        // Only update stereo/dual-mono verdict when above noise floor so silence doesn't flicker UI.
+        if peak_max > 2e-4 {
+            let is_stereo = metrics.2 > 1e-4 || metrics.2 > peak_max * 0.02;
+            LAST_TRUE_STEREO.store(is_stereo, Ordering::Relaxed);
         }
     }
 
     let nbytes = unsafe { orig(st, effective_pcm, frame_size, data, max_data_bytes) };
 
     if tracked && nbytes > 0 && !data.is_null() {
+        let now = unsafe { GetTickCount64() };
         let toc = unsafe { *data };
         LAST_FRAME_BYTES.store(nbytes as u32, Ordering::Relaxed);
         LAST_TOC.store(toc as u32, Ordering::Relaxed);
-        LAST_ENCODE_TICK.store(unsafe { GetTickCount64() }, Ordering::Release);
+        LAST_ENCODE_TICK.store(now, Ordering::Release);
+        if clipped_any {
+            LAST_CLIP_TICK.store(now, Ordering::Release);
+        }
 
-        if frame_idx == 0 || (frame_idx % 150 == 0 && get_config().verbose_stats) {
+        if frame_idx == 0 || (frame_idx % 150 == 0 && hot.verbose_stats) {
             let toc_stereo = (toc & 0x04) != 0;
             let toc_cfg = toc >> 3;
-            let verdict = if metrics.0 < 1e-5 && metrics.1 < 1e-5 {
+            let peak_max = metrics.0.max(metrics.1);
+            let verdict = if peak_max <= 2e-4 {
                 "SILENCE"
-            } else if metrics.2 > 1e-4 {
+            } else if metrics.2 > 1e-4 || metrics.2 > peak_max * 0.02 {
                 "TRUE STEREO (L!=R)"
             } else {
                 "DUAL-MONO (L==R)"
@@ -773,22 +978,91 @@ unsafe extern "C" fn detour_opus_encode_float(
 }
 
 // ---------------------------------------------------------------------------
-// Module scanning & hook installation
+// Module discovery, structural scanning & hook installation
 // ---------------------------------------------------------------------------
 
-unsafe fn resolve_sig(text_base: *const u8, text_len: usize, sig: &Signature) -> Option<*mut u8> {
-    let slice = unsafe { core::slice::from_raw_parts(text_base, text_len) };
-    let hits = scan_aob(slice, sig.pattern);
-    if hits.len() == 1 {
-        Some(unsafe { text_base.add(hits[0]) as *mut u8 })
-    } else {
-        log_line(&format!(
-            "ERROR: signature '{}' matched {} time(s) (expected 1)",
-            sig.name,
-            hits.len()
-        ));
-        None
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+unsafe fn is_leetcord_loaded() -> bool {
+    let w1 = wide_z("leetcord_hook.dll");
+    let w2 = wide_z("leetcord_hook_v2.dll");
+    unsafe { !GetModuleHandleW(w1.as_ptr()).is_null() || !GetModuleHandleW(w2.as_ptr()).is_null() }
+}
+
+unsafe fn scan_module_stereo(base: *const u8) -> Option<(usize, usize, ResolvedStereo)> {
+    if base.is_null() {
+        return None;
     }
+    let header = unsafe { core::slice::from_raw_parts(base, 4096) };
+    let text = parse_pe64_text(header)?;
+    let text_len = text.virtual_size.min(text.raw_size);
+    if text_len < 0x1000 {
+        return None;
+    }
+    let text_slice = unsafe { core::slice::from_raw_parts(base.add(text.rva), text_len) };
+    let resolved = resolve_stereo_hooks(text_slice, text.rva);
+    Some((text.rva, text_len, resolved))
+}
+
+unsafe fn locate_audio_module() -> Option<(&'static str, *const u8, usize, usize, ResolvedStereo)> {
+    let media_core_w = wide_z("discord_media_core.dll");
+
+    // 1. Official Discord Phoenix 2.0: media engine lives in `discord_media_core.dll`.
+    let mc = unsafe { GetModuleHandleW(media_core_w.as_ptr()) } as *const u8;
+    if !mc.is_null() {
+        if let Some((rva, len, res)) = unsafe { scan_module_stereo(mc) } {
+            if res.resolved_count() > 0 {
+                return Some(("discord_media_core.dll", mc, rva, len, res));
+            }
+            if unsafe { is_leetcord_loaded() } {
+                HOOK_CONFLICT.store(true, Ordering::Release);
+                log_line("WARNING: leetcord_hook.dll is already loaded and hooked discord_media_core.dll - skipping duplicate stereo hooks.");
+                return None;
+            }
+        }
+    }
+
+    // 2. Legacy Phoenix Beta / out-of-process `discord_media.exe`: audio engine lives in host module.
+    let host = unsafe { GetModuleHandleW(core::ptr::null()) } as *const u8;
+    if !host.is_null() {
+        if let Some((rva, len, res)) = unsafe { scan_module_stereo(host) } {
+            if res.opus_encoder_new.is_some() || res.conn_set_codecs.is_some() {
+                return Some(("host module", host, rva, len, res));
+            }
+        }
+    }
+
+    // 3. Official Discord Phoenix 2.0 loads `discord_media_core.dll` lazily on first voice
+    //    channel join or Voice & Video settings open. Wait cleanly until it loads (no timeout).
+    WAITING_FOR_MEDIA.store(true, Ordering::Release);
+    log_line("Waiting for discord_media_core.dll to load (loads on first voice join / settings open)...");
+    let mut ticks: u32 = 0;
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        let sleep_ms = if ticks < 40 { 250 } else { 500 };
+        unsafe { Sleep(sleep_ms) };
+        ticks = ticks.saturating_add(1);
+        let mc = unsafe { GetModuleHandleW(media_core_w.as_ptr()) } as *const u8;
+        if !mc.is_null() {
+            // Brief settle pause so loader finishes DLL init before we inspect .text
+            unsafe { Sleep(100) };
+            WAITING_FOR_MEDIA.store(false, Ordering::Release);
+            if let Some((rva, len, res)) = unsafe { scan_module_stereo(mc) } {
+                if res.resolved_count() > 0 {
+                    return Some(("discord_media_core.dll", mc, rva, len, res));
+                }
+                if unsafe { is_leetcord_loaded() } {
+                    HOOK_CONFLICT.store(true, Ordering::Release);
+                    log_line("WARNING: leetcord_hook.dll already hooked discord_media_core.dll - skipping duplicate hooks.");
+                    return None;
+                }
+            }
+            return None;
+        }
+    }
+    WAITING_FOR_MEDIA.store(false, Ordering::Release);
+    None
 }
 
 unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
@@ -799,10 +1073,12 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     let hmod = DLL_HANDLE.load(Ordering::Acquire) as HMODULE;
     let dir = init_dll_dir(hmod);
     let _ = DLL_DIR.set(dir);
+    rotate_log_if_large();
 
-    let cfg = reload_config();
+    let cfg = reload_config(true);
     log_line(&format!(
-        "=== phoenix_stereo_hook initialized (by 99f9 · https://github.com/99f9) | enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} disable_dtx={} comp={} lsb={} ui={} ===",
+        "=== phoenix_stereo_hook v{} initialized (by 99f9 - https://github.com/99f9) | enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} disable_dtx={} comp={} lsb={} ui={} ===",
+        updater::APP_VERSION,
         cfg.enabled,
         opus::FIXED_BITRATE_BPS,
         cfg.gain_db,
@@ -816,102 +1092,13 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
         cfg.ui_enabled
     ));
 
-    let base = unsafe { GetModuleHandleW(core::ptr::null()) } as *const u8;
-    if base.is_null() {
-        log_line("ERROR: GetModuleHandleW(NULL) returned null");
-        return 1;
-    }
-
-    let header = unsafe { core::slice::from_raw_parts(base, 4096) };
-    let Some(text) = parse_pe64_text(header) else {
-        log_line("ERROR: failed to parse PE64 .text section of host module");
-        return 1;
-    };
-
-    let text_base = unsafe { base.add(text.rva) };
-    let text_len = text.virtual_size.min(text.raw_size);
-    log_line(&format!(
-        "Host module base={base:?} .text rva={:#x} len={:#x}",
-        text.rva, text_len
-    ));
-
-    let mut installed = Vec::new();
-    let specs: &[(&Signature, usize, &AtomicUsize)] = &[
-        (
-            &sigs::OPUS_ENCODER_CTL,
-            detour_opus_encoder_ctl as *const () as usize,
-            &ORIG_OPUS_ENCODER_CTL,
-        ),
-        (
-            &sigs::OPUS_ENCODE_FLOAT,
-            detour_opus_encode_float as *const () as usize,
-            &ORIG_OPUS_ENCODE_FLOAT,
-        ),
-        (
-            &sigs::OPUS_ENCODER_CREATE,
-            detour_opus_encoder_create as *const () as usize,
-            &ORIG_OPUS_ENCODER_CREATE,
-        ),
-        (
-            &sigs::OPUS_ENCODER_NEW,
-            detour_opus_encoder_new as *const () as usize,
-            &ORIG_OPUS_ENCODER_NEW,
-        ),
-        (
-            &sigs::CONN_SET_CODECS,
-            detour_conn_set_codecs as *const () as usize,
-            &ORIG_CONN_SET_CODECS,
-        ),
-        (
-            &sigs::VOICE_PROCESSING_CONFIGURE,
-            detour_voice_processing_configure as *const () as usize,
-            &ORIG_VOICE_PROC_CONFIGURE,
-        ),
-        (
-            &sigs::APM_PROCESS_CAPTURE,
-            detour_apm_process_capture as *const () as usize,
-            &ORIG_APM_PROCESS_CAPTURE,
-        ),
-        (
-            &sigs::AUDIO_DEV_OPEN_DEVICE,
-            detour_audio_dev_open as *const () as usize,
-            &ORIG_AUDIO_DEV_OPEN,
-        ),
-        (
-            &sigs::AUDIO_DEV_REOPEN_DEVICE,
-            detour_audio_dev_reopen as *const () as usize,
-            &ORIG_AUDIO_DEV_REOPEN,
-        ),
-    ];
-
-    for (sig, detour_addr, orig_slot) in specs {
-        let Some(target) = (unsafe { resolve_sig(text_base, text_len, sig) }) else {
-            continue;
-        };
-        let rva = (target as usize) - (base as usize);
-        match unsafe { InlineHook::install(target, *detour_addr, sig.stolen_len, orig_slot) } {
-            Ok(hook) => {
-                log_line(&format!(
-                    "Hooked {:31} @ {target:?} (rva={rva:#x}, stolen={}B)",
-                    sig.name, sig.stolen_len
-                ));
-                installed.push(hook);
-            }
-            Err(e) => {
-                log_line(&format!("ERROR: failed to hook {}: {e}", sig.name));
-            }
-        }
-    }
-
-    let count = installed.len();
-    let _ = INSTALLED_HOOKS.set(Mutex::new(installed));
-
+    // Start overlay UI and async update check immediately so the Tokyo Night pill appears
+    // even if `discord_media_core.dll` is loaded lazily after Discord Phoenix launches.
     if cfg.ui_enabled {
         ui::start_ui_thread(hmod);
         log_line("Overlay UI active (click pill to expand, Alt+Shift+S to hide/show).");
     }
 
-    // Check GitHub (99f9/PhoenixStereo) asynchronously so startup never blocks.
     unsafe {
         let h_upd = CreateThread(
             core::ptr::null_mut(),
@@ -926,8 +1113,110 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
         }
     }
 
+    let Some((mod_label, base, text_rva, text_len, resolved)) = (unsafe { locate_audio_module() }) else {
+        if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && !HOOK_CONFLICT.load(Ordering::Acquire) {
+            log_line("ERROR: audio hooks could not be resolved in discord_media_core.dll or host module");
+        }
+        return 1;
+    };
+
+    CAPTURE_SR_OFF.store(resolved.capture_sr_off, Ordering::Release);
+    CAPTURE_CH_OFF.store(resolved.capture_ch_off, Ordering::Release);
     log_line(&format!(
-        "Ready: {count}/{} hooks active. Join or rejoin a voice channel to activate stereo.",
+        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x}",
+        resolved.capture_sr_off, resolved.capture_ch_off
+    ));
+
+    let mut installed = Vec::new();
+    let specs: &[(&str, Option<usize>, usize, &AtomicUsize)] = &[
+        (
+            "opus_encoder_ctl",
+            resolved.opus_encoder_ctl,
+            detour_opus_encoder_ctl as *const () as usize,
+            &ORIG_OPUS_ENCODER_CTL,
+        ),
+        (
+            "opus_encode_float",
+            resolved.opus_encode_float,
+            detour_opus_encode_float as *const () as usize,
+            &ORIG_OPUS_ENCODE_FLOAT,
+        ),
+        (
+            "opus_encoder_create",
+            resolved.opus_encoder_create,
+            detour_opus_encoder_create as *const () as usize,
+            &ORIG_OPUS_ENCODER_CREATE,
+        ),
+        (
+            "OpusEncoder::new",
+            resolved.opus_encoder_new,
+            detour_opus_encoder_new as *const () as usize,
+            &ORIG_OPUS_ENCODER_NEW,
+        ),
+        (
+            "Conn::set_codecs",
+            resolved.conn_set_codecs,
+            detour_conn_set_codecs as *const () as usize,
+            &ORIG_CONN_SET_CODECS,
+        ),
+        (
+            "VoiceProcessingStage::configure",
+            resolved.voice_proc_configure,
+            detour_voice_processing_configure as *const () as usize,
+            &ORIG_VOICE_PROC_CONFIGURE,
+        ),
+        (
+            "AudioProcessing::process_capture",
+            resolved.apm_process_capture,
+            detour_apm_process_capture as *const () as usize,
+            &ORIG_APM_PROCESS_CAPTURE,
+        ),
+        (
+            "AudioDeviceManager::open_device",
+            resolved.audio_dev_open,
+            detour_audio_dev_open as *const () as usize,
+            &ORIG_AUDIO_DEV_OPEN,
+        ),
+        (
+            "AudioDeviceManager::reopen_device",
+            resolved.audio_dev_reopen,
+            detour_audio_dev_reopen as *const () as usize,
+            &ORIG_AUDIO_DEV_REOPEN,
+        ),
+    ];
+
+    for (name, rva_opt, detour_addr, orig_slot) in specs {
+        let Some(rva) = *rva_opt else {
+            log_line(&format!("ERROR: failed to resolve {name} in {mod_label}"));
+            continue;
+        };
+        let target = unsafe { base.add(rva) as *mut u8 };
+        let prologue = unsafe { core::slice::from_raw_parts(target, 32) };
+        let Some(stolen_len) = calc_stolen_len(prologue) else {
+            log_line(&format!(
+                "ERROR: unsupported prologue for {name} @ rva={rva:#x}"
+            ));
+            continue;
+        };
+        match unsafe { InlineHook::install(target, *detour_addr, stolen_len, orig_slot) } {
+            Ok(hook) => {
+                log_line(&format!(
+                    "Hooked {name:32} @ {target:?} (rva={rva:#x}, stolen={stolen_len}B)"
+                ));
+                installed.push(hook);
+            }
+            Err(e) => {
+                log_line(&format!("ERROR: failed to hook {name}: {e}"));
+            }
+        }
+    }
+
+    let count = installed.len();
+    HOOKS_ACTIVE_COUNT.store(count as u32, Ordering::Release);
+    let _ = INSTALLED_HOOKS.set(Mutex::new(installed));
+
+    log_line(&format!(
+        "Ready: {count}/{} hooks active in {mod_label}. Join or rejoin a voice channel to activate stereo.",
         specs.len()
     ));
     0
@@ -958,6 +1247,7 @@ pub unsafe extern "system" fn DllMain(
             }
         }
         DLL_PROCESS_DETACH => {
+            SHUTDOWN_REQUESTED.store(true, Ordering::Release);
             ui::stop_ui_thread();
             if let Some(lock) = INSTALLED_HOOKS.get() {
                 if let Ok(hooks) = lock.lock() {

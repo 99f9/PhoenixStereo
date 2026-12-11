@@ -11,7 +11,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use phoenix_stereo_shared::{
-    updater::UpdateInfo, StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+    updater::{UpdateImportance, UpdateInfo},
+    StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
 };
 
 use crate::win32::*;
@@ -23,6 +24,7 @@ use crate::win32::*;
 #[derive(Clone, Copy, Default)]
 pub struct TelemetrySnapshot {
     pub active: bool,
+    pub clipping: bool,
     pub true_stereo: bool,
     pub capture_ch: u32,
     pub frame_bytes: u32,
@@ -30,6 +32,11 @@ pub struct TelemetrySnapshot {
     pub peak_l: f32,
     pub peak_r: f32,
     pub apm_restored: u64,
+    pub hooks_active: u32,
+    pub hooks_total: u32,
+    pub waiting_media: bool,
+    pub hook_conflict: bool,
+    pub encoder_epoch: u64,
 }
 
 static UI_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -204,6 +211,63 @@ impl Fonts {
     }
 }
 
+/// Persistent off-screen GDI backbuffer reused across repaints (zero per-frame allocations).
+struct BackBuffer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl BackBuffer {
+    const fn empty() -> Self {
+        Self {
+            dc: core::ptr::null_mut(),
+            bmp: core::ptr::null_mut(),
+            old_bmp: core::ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    unsafe fn ensure(&mut self, hdc_screen: HDC, w: i32, h: i32) -> HDC {
+        if !self.dc.is_null() && self.w == w && self.h == h {
+            return self.dc;
+        }
+        unsafe { self.destroy() };
+        let dc = unsafe { CreateCompatibleDC(hdc_screen) };
+        let bmp = unsafe { CreateCompatibleBitmap(hdc_screen, w, h) };
+        let old_bmp = unsafe { SelectObject(dc, bmp) };
+        unsafe { SetBkMode(dc, TRANSPARENT) };
+        self.dc = dc;
+        self.bmp = bmp;
+        self.old_bmp = old_bmp;
+        self.w = w;
+        self.h = h;
+        dc
+    }
+
+    unsafe fn destroy(&mut self) {
+        if !self.dc.is_null() {
+            unsafe {
+                if !self.old_bmp.is_null() {
+                    SelectObject(self.dc, self.old_bmp);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp);
+                }
+                DeleteDC(self.dc);
+            }
+            self.dc = core::ptr::null_mut();
+            self.bmp = core::ptr::null_mut();
+            self.old_bmp = core::ptr::null_mut();
+            self.w = 0;
+            self.h = 0;
+        }
+    }
+}
+
 struct UiState {
     hwnd: HWND,
     owner: HWND,
@@ -212,9 +276,13 @@ struct UiState {
     telemetry: TelemetrySnapshot,
     meter_l: f32,
     meter_r: f32,
+    peak_hold_l: f32,
+    peak_hold_r: f32,
     user_hidden: bool,
     shown: bool,
     master_dirty: bool,
+    slider_dirty: bool,
+    telemetry_fast: bool,
     hover: HitZone,
     tracking_mouse: bool,
     dragging_window: bool,
@@ -225,35 +293,44 @@ struct UiState {
     drag_start_offset_y: i32,
     last_rect: RECT,
     last_active: bool,
+    last_clipping: bool,
     last_true_stereo: bool,
     last_frame_bytes: u32,
+    last_hooks_active: u32,
+    last_waiting_media: bool,
+    last_encoder_epoch: u64,
     update_info: Option<UpdateInfo>,
     update_screen: bool,
     update_dismissed: bool,
+    update_auto_expanded: bool,
     fonts: Fonts,
+    backbuf: BackBuffer,
 }
 
 impl UiState {
     unsafe fn new(hwnd: HWND) -> Self {
         let dpi = unsafe { get_system_dpi() };
-        let mut cfg = crate::get_config();
+        let cfg = crate::get_config();
         let fonts = unsafe { Fonts::create(dpi) };
         let update_info = crate::available_update();
         let update_screen = update_info.is_some();
-        if update_screen {
-            cfg.ui_minimized = false;
-        }
+        let update_auto_expanded = update_screen && cfg.ui_minimized;
+        let snap = crate::read_telemetry();
         Self {
             hwnd,
             owner: core::ptr::null_mut(),
             dpi,
             cfg,
-            telemetry: TelemetrySnapshot::default(),
+            telemetry: snap,
             meter_l: 0.0,
             meter_r: 0.0,
+            peak_hold_l: 0.0,
+            peak_hold_r: 0.0,
             user_hidden: false,
             shown: false,
             master_dirty: false,
+            slider_dirty: false,
+            telemetry_fast: false,
             hover: HitZone::None,
             tracking_mouse: false,
             dragging_window: false,
@@ -264,13 +341,35 @@ impl UiState {
             drag_start_offset_y: 0,
             last_rect: RECT::default(),
             last_active: false,
+            last_clipping: false,
             last_true_stereo: false,
             last_frame_bytes: 0,
+            last_hooks_active: snap.hooks_active,
+            last_waiting_media: snap.waiting_media,
+            last_encoder_epoch: snap.encoder_epoch,
             update_info,
             update_screen,
             update_dismissed: false,
+            update_auto_expanded,
             fonts,
+            backbuf: BackBuffer::empty(),
         }
+    }
+
+    #[inline]
+    fn is_critical_update(&self) -> bool {
+        self.update_info
+            .as_ref()
+            .map(|u| u.importance == UpdateImportance::Critical)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_minimized(&self) -> bool {
+        if self.is_critical_update() {
+            return false;
+        }
+        self.cfg.ui_minimized && !self.update_auto_expanded
     }
 
     #[inline]
@@ -285,7 +384,7 @@ impl UiState {
 
     #[inline]
     fn desired_size(&self) -> (i32, i32) {
-        if self.cfg.ui_minimized {
+        if self.is_minimized() {
             (self.s(PILL_W), self.s(PILL_H))
         } else {
             (self.s(PANEL_W), self.s(PANEL_H))
@@ -293,18 +392,19 @@ impl UiState {
     }
 
     fn commit_config(&mut self) {
+        self.slider_dirty = false;
         crate::update_config(self.cfg.clone());
     }
 
     fn hit_test(&self, lx: i32, ly: i32) -> HitZone {
-        if self.cfg.ui_minimized {
+        if self.is_minimized() {
             if (0..=PILL_W).contains(&lx) && (0..=PILL_H).contains(&ly) {
                 return HitZone::PillBody;
             }
             return HitZone::None;
         }
 
-        if in_rect(lx, ly, 258, 9, 282, 33) {
+        if !self.is_critical_update() && in_rect(lx, ly, 258, 9, 282, 33) {
             return HitZone::BtnMinimize;
         }
         if in_rect(lx, ly, 286, 9, 310, 33) {
@@ -320,10 +420,10 @@ impl UiState {
 
         // First-screen UPDATE AVAILABLE hit targets
         if self.update_screen && self.update_info.is_some() {
-            if in_rect(lx, ly, 22, 282, 298, 326) {
+            if in_rect(lx, ly, 22, 294, 298, 336) {
                 return HitZone::UpdateOpenBtn;
             }
-            if in_rect(lx, ly, 22, 336, 298, 374) {
+            if !self.is_critical_update() && in_rect(lx, ly, 22, 346, 298, 382) {
                 return HitZone::UpdateDismissBtn;
             }
             if in_rect(lx, ly, 64, 430, 256, 448) {
@@ -367,7 +467,7 @@ impl UiState {
         HitZone::None
     }
 
-    fn set_gain_from_logical_x(&mut self, lx: i32) {
+    fn set_gain_from_logical_x(&mut self, lx: i32, persist: bool) {
         let track_l = 24;
         let track_r = 296;
         let clamped = lx.clamp(track_l, track_r);
@@ -376,8 +476,37 @@ impl UiState {
         let db = (raw.round() as i16).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         if self.cfg.gain_db != db {
             self.cfg.gain_db = db;
+            if persist {
+                self.commit_config();
+            } else {
+                // Live lock-free preview while dragging: zero disk writes, zero log spam.
+                self.slider_dirty = true;
+                crate::apply_gain_live(db);
+            }
+            unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+        }
+    }
+
+    fn adjust_gain_by(&mut self, delta: i16) {
+        let next = (self.cfg.gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        if next != self.cfg.gain_db {
+            self.cfg.gain_db = next;
             self.commit_config();
             unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+        }
+    }
+
+    unsafe fn set_telemetry_rate(&mut self, fast: bool) {
+        if self.telemetry_fast != fast {
+            self.telemetry_fast = fast;
+            unsafe {
+                SetTimer(
+                    self.hwnd,
+                    TIMER_TELEMETRY,
+                    if fast { 50 } else { 500 },
+                    core::ptr::null(),
+                );
+            }
         }
     }
 
@@ -399,11 +528,24 @@ impl UiState {
             if self.shown {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.shown = false;
+                unsafe { self.set_telemetry_rate(false) };
             }
             return;
         }
 
-        if self.dragging_window && !force_reposition {
+        // Per-monitor DPI tracking: rebuild fonts cleanly if Discord moves across DPI monitors.
+        let owner_dpi = unsafe { get_window_dpi(self.owner) };
+        let mut dpi_changed = false;
+        if owner_dpi != self.dpi {
+            self.dpi = owner_dpi;
+            unsafe {
+                self.fonts.destroy();
+                self.fonts = Fonts::create(owner_dpi);
+            }
+            dpi_changed = true;
+        }
+
+        if self.dragging_window && !force_reposition && !dpi_changed {
             return;
         }
 
@@ -454,7 +596,7 @@ impl UiState {
             || target.right != self.last_rect.right
             || target.bottom != self.last_rect.bottom;
 
-        if rect_changed || force_reposition || !self.shown {
+        if rect_changed || force_reposition || dpi_changed || !self.shown {
             unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -469,7 +611,7 @@ impl UiState {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     self.shown = true;
                 }
-                if rect_changed || force_reposition {
+                if rect_changed || force_reposition || dpi_changed {
                     InvalidateRect(self.hwnd, core::ptr::null(), FALSE);
                 }
             }
@@ -478,14 +620,21 @@ impl UiState {
     }
 
     unsafe fn update_telemetry(&mut self) {
-        // Pick up async GitHub update result as soon as it arrives and show the UPDATE AVAILABLE first screen once.
+        // Pick up async GitHub update result as soon as it arrives without mutating saved ui_minimized.
         if self.update_info.is_none() {
             if let Some(info) = crate::available_update() {
+                let is_crit = info.importance == UpdateImportance::Critical;
                 self.update_info = Some(info);
-                if !self.update_dismissed {
+                if is_crit || !self.update_dismissed {
                     self.update_screen = true;
+                    if is_crit {
+                        self.user_hidden = false;
+                        self.update_dismissed = false;
+                    }
                     if self.cfg.ui_minimized && !self.user_hidden {
-                        self.cfg.ui_minimized = false;
+                        self.update_auto_expanded = true;
+                        unsafe { self.sync_with_owner(true) };
+                    } else if is_crit {
                         unsafe { self.sync_with_owner(true) };
                     } else if self.shown {
                         unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
@@ -495,10 +644,20 @@ impl UiState {
         }
 
         if !self.shown {
+            unsafe { self.set_telemetry_rate(false) };
             return;
         }
         let snap = crate::read_telemetry();
         self.telemetry = snap;
+
+        // Auto-clear "Rejoin voice channel to apply" banner once a new OpusEncoder is created.
+        if snap.encoder_epoch != self.last_encoder_epoch {
+            self.last_encoder_epoch = snap.encoder_epoch;
+            if self.master_dirty {
+                self.master_dirty = false;
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+        }
 
         let target_l = if snap.active {
             snap.peak_l.clamp(0.0, 1.0).sqrt()
@@ -521,18 +680,45 @@ impl UiState {
         } else {
             self.meter_r * 0.78
         };
+        let next_hl = if next_l >= self.peak_hold_l {
+            next_l
+        } else {
+            (self.peak_hold_l - 0.012).max(0.0)
+        };
+        let next_hr = if next_r >= self.peak_hold_r {
+            next_r
+        } else {
+            (self.peak_hold_r - 0.012).max(0.0)
+        };
 
-        let meter_changed =
-            (next_l - self.meter_l).abs() > 0.008 || (next_r - self.meter_r).abs() > 0.008;
+        let meter_changed = (next_l - self.meter_l).abs() > 0.008
+            || (next_r - self.meter_r).abs() > 0.008
+            || (next_hl - self.peak_hold_l).abs() > 0.008
+            || (next_hr - self.peak_hold_r).abs() > 0.008;
         let state_changed = snap.active != self.last_active
+            || snap.clipping != self.last_clipping
             || snap.true_stereo != self.last_true_stereo
-            || snap.frame_bytes != self.last_frame_bytes;
+            || snap.frame_bytes != self.last_frame_bytes
+            || snap.hooks_active != self.last_hooks_active
+            || snap.waiting_media != self.last_waiting_media;
 
         self.meter_l = if next_l < 0.004 { 0.0 } else { next_l };
         self.meter_r = if next_r < 0.004 { 0.0 } else { next_r };
+        self.peak_hold_l = if next_hl < 0.004 { 0.0 } else { next_hl };
+        self.peak_hold_r = if next_hr < 0.004 { 0.0 } else { next_hr };
         self.last_active = snap.active;
+        self.last_clipping = snap.clipping;
         self.last_true_stereo = snap.true_stereo;
         self.last_frame_bytes = snap.frame_bytes;
+        self.last_hooks_active = snap.hooks_active;
+        self.last_waiting_media = snap.waiting_media;
+
+        let need_fast = snap.active
+            || self.meter_l > 0.0
+            || self.meter_r > 0.0
+            || self.peak_hold_l > 0.0
+            || self.peak_hold_r > 0.0;
+        unsafe { self.set_telemetry_rate(need_fast) };
 
         if meter_changed || state_changed {
             unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
@@ -543,11 +729,16 @@ impl UiState {
         match zone {
             HitZone::PillBody => {
                 self.cfg.ui_minimized = false;
+                self.update_auto_expanded = false;
                 self.commit_config();
                 unsafe { self.sync_with_owner(true) };
             }
             HitZone::BtnMinimize => {
+                if self.is_critical_update() {
+                    return;
+                }
                 self.cfg.ui_minimized = true;
+                self.update_auto_expanded = false;
                 self.hover = HitZone::None;
                 self.commit_config();
                 unsafe { self.sync_with_owner(true) };
@@ -602,10 +793,14 @@ impl UiState {
                 }
             }
             HitZone::UpdateDismissBtn => {
+                if self.is_critical_update() {
+                    return;
+                }
                 self.update_screen = false;
                 self.update_dismissed = true;
+                self.update_auto_expanded = false;
                 self.hover = HitZone::None;
-                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                unsafe { self.sync_with_owner(true) };
             }
             HitZone::UpdateHeaderPill => {
                 if self.update_info.is_some() {
@@ -622,23 +817,20 @@ impl UiState {
     }
 
     // -----------------------------------------------------------------------
-    // Painting (Tokyo Night double-buffered GDI)
+    // Painting (Tokyo Night zero-alloc double-buffered GDI)
     // -----------------------------------------------------------------------
 
-    unsafe fn paint(&self, hdc_screen: HDC) {
+    unsafe fn paint(&mut self, hdc_screen: HDC) {
         let mut cr = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut cr) };
         let w = (cr.right - cr.left).max(1);
         let h = (cr.bottom - cr.top).max(1);
 
-        let mem_dc = unsafe { CreateCompatibleDC(hdc_screen) };
-        let mem_bmp = unsafe { CreateCompatibleBitmap(hdc_screen, w, h) };
-        let old_bmp = unsafe { SelectObject(mem_dc, mem_bmp) };
-        unsafe { SetBkMode(mem_dc, TRANSPARENT) };
+        let mem_dc = unsafe { self.backbuf.ensure(hdc_screen, w, h) };
 
-        if self.cfg.ui_minimized {
+        if self.is_minimized() {
             unsafe { self.paint_pill(mem_dc, w, h) };
-        } else if self.update_screen && self.update_info.is_some() {
+        } else if (self.update_screen || self.is_critical_update()) && self.update_info.is_some() {
             unsafe { self.paint_update_screen(mem_dc, w, h) };
         } else {
             unsafe { self.paint_panel(mem_dc, w, h) };
@@ -646,14 +838,17 @@ impl UiState {
 
         unsafe {
             BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(mem_bmp);
-            DeleteDC(mem_dc);
         }
     }
 
     fn status_info(&self) -> (COLORREF, &'static str) {
-        if !self.cfg.enabled {
+        if self.telemetry.hook_conflict {
+            (COL_ROSE, "CONFLICT")
+        } else if self.telemetry.waiting_media {
+            (COL_PURPLE, "WAITING")
+        } else if self.telemetry.hooks_active > 0 && self.telemetry.hooks_active < self.telemetry.hooks_total {
+            (COL_GOLD, "PARTIAL")
+        } else if !self.cfg.enabled {
             (COL_MUTED, "DISABLED")
         } else if !self.telemetry.active {
             (COL_SKY, "STANDBY")
@@ -727,8 +922,8 @@ impl UiState {
         let y_l = h / 2 - mh - 1;
         let y_r = h / 2 + 1;
         unsafe {
-            self.paint_bar(dc, mx, y_l, mw, mh, self.meter_l, COL_SKY);
-            self.paint_bar(dc, mx, y_r, mw, mh, self.meter_r, COL_PURPLE);
+            self.paint_bar(dc, mx, y_l, mw, mh, self.meter_l, 0.0, COL_SKY);
+            self.paint_bar(dc, mx, y_r, mw, mh, self.meter_r, 0.0, COL_PURPLE);
             draw_text(
                 dc,
                 "▴",
@@ -747,18 +942,24 @@ impl UiState {
         let Some(ref info) = self.update_info else {
             return;
         };
+        let is_critical = info.importance == UpdateImportance::Critical;
+        let accent = if is_critical { COL_ROSE } else { COL_SKY };
 
         // Frame & Tokyo Night header
         unsafe {
             fill_rect(dc, 0, 0, w, h, COL_BG);
             fill_rect(dc, 0, 0, w, self.s(40), COL_SURFACE);
-            fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
-            fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
-            fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
+            if is_critical {
+                fill_rect(dc, 0, 0, w, self.s(2).max(2), COL_ROSE);
+            } else {
+                fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
+                fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
+                fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
+            }
             fill_rect(dc, 0, self.s(39), w, self.s(40), COL_BORDER);
-            stroke_rect(dc, 0, 0, w - 1, h - 1, COL_BORDER);
+            stroke_rect(dc, 0, 0, w - 1, h - 1, if is_critical { COL_ROSE } else { COL_BORDER });
 
-            fill_circle(dc, self.s(14), self.s(17), self.s(7), COL_ROSE);
+            fill_circle(dc, self.s(14), self.s(17), self.s(7), accent);
             draw_text(
                 dc,
                 "Phoenix Stereo",
@@ -770,93 +971,95 @@ impl UiState {
                 COL_BRIGHT,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            let badge_txt = if is_critical { "CRITICAL" } else { "RECOMMENDED" };
             fill_round_rect(
                 dc,
-                self.s(156),
+                self.s(154),
                 self.s(11),
-                self.s(248),
+                self.s(252),
                 self.s(30),
                 self.s(6),
                 COL_INSET,
-                COL_ROSE,
+                accent,
             );
             draw_text(
                 dc,
-                "NEW UPDATE",
-                self.s(156),
+                badge_txt,
+                self.s(154),
                 self.s(11),
-                self.s(248),
+                self.s(252),
                 self.s(30),
-                self.fonts.tiny,
-                COL_ROSE,
+                self.fonts.mono_tiny,
+                accent,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
-            let min_bg = if self.hover == HitZone::BtnMinimize { COL_HOVER } else { COL_SURFACE };
+            if !is_critical {
+                let min_bg = if self.hover == HitZone::BtnMinimize { COL_HOVER } else { COL_SURFACE };
+                fill_round_rect(dc, self.s(258), self.s(9), self.s(282), self.s(33), self.s(6), min_bg, min_bg);
+                draw_text(dc, "─", self.s(258), self.s(9), self.s(282), self.s(33), self.fonts.bold, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
             let hide_bg = if self.hover == HitZone::BtnHide { COL_ROSE } else { COL_SURFACE };
-            fill_round_rect(dc, self.s(258), self.s(9), self.s(282), self.s(33), self.s(6), min_bg, min_bg);
-            draw_text(dc, "─", self.s(258), self.s(9), self.s(282), self.s(33), self.fonts.bold, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             fill_round_rect(dc, self.s(286), self.s(9), self.s(310), self.s(33), self.s(6), hide_bg, hide_bg);
             draw_text(dc, "×", self.s(286), self.s(8), self.s(310), self.s(33), self.fonts.title, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        // --- Hero Update Badge & Title (y = 58..162) ---
+        // --- Hero Update Badge & Title (y = 50..136) ---
         unsafe {
-            // Circular upward-arrow emblem
             fill_round_rect(
                 dc,
-                self.s(136),
-                self.s(58),
-                self.s(184),
-                self.s(106),
-                self.s(24),
+                self.s(139),
+                self.s(50),
+                self.s(181),
+                self.s(92),
+                self.s(21),
                 COL_SURFACE,
-                COL_PURPLE,
+                if is_critical { COL_ROSE } else { COL_PURPLE },
             );
             draw_text(
                 dc,
-                "↑",
-                self.s(136),
-                self.s(56),
-                self.s(184),
-                self.s(106),
+                if is_critical { "!" } else { "↑" },
+                self.s(139),
+                self.s(48),
+                self.s(181),
+                self.s(92),
                 self.fonts.ver,
-                COL_SKY,
+                accent,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             draw_text(
                 dc,
-                "UPDATE AVAILABLE",
+                if is_critical { "CRITICAL UPDATE" } else { "UPDATE AVAILABLE" },
                 self.s(16),
-                self.s(114),
+                self.s(98),
                 self.s(304),
-                self.s(138),
+                self.s(120),
                 self.fonts.hero,
-                COL_BRIGHT,
+                if is_critical { COL_ROSE } else { COL_BRIGHT },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
                 dc,
                 "github.com/99f9/PhoenixStereo",
                 self.s(16),
-                self.s(138),
+                self.s(120),
                 self.s(304),
-                self.s(158),
+                self.s(136),
                 self.fonts.small,
                 COL_MUTED,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 
-        // --- Version Comparison Card: Old vs New (y = 170..264) ---
+        // --- Version Comparison Card: Old vs New (y = 144..224) ---
         unsafe {
             fill_round_rect(
                 dc,
                 self.s(22),
-                self.s(170),
+                self.s(144),
                 self.s(298),
-                self.s(264),
+                self.s(224),
                 self.s(10),
                 COL_SURFACE,
                 COL_BORDER,
@@ -866,9 +1069,9 @@ impl UiState {
             fill_round_rect(
                 dc,
                 self.s(34),
-                self.s(184),
+                self.s(154),
                 self.s(140),
-                self.s(250),
+                self.s(214),
                 self.s(8),
                 COL_INSET,
                 COL_BORDER,
@@ -877,9 +1080,9 @@ impl UiState {
                 dc,
                 "INSTALLED",
                 self.s(34),
-                self.s(190),
+                self.s(159),
                 self.s(140),
-                self.s(208),
+                self.s(175),
                 self.fonts.mono_tiny,
                 COL_MUTED,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -888,9 +1091,9 @@ impl UiState {
                 dc,
                 &info.current_version,
                 self.s(34),
-                self.s(208),
+                self.s(175),
                 self.s(140),
-                self.s(244),
+                self.s(209),
                 self.fonts.ver,
                 COL_TEXT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -901,59 +1104,138 @@ impl UiState {
                 dc,
                 "→",
                 self.s(140),
-                self.s(184),
+                self.s(154),
                 self.s(180),
-                self.s(250),
+                self.s(214),
                 self.fonts.hero,
-                COL_SKY,
+                accent,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             // New (latest) version box
+            let latest_col = if is_critical { COL_ROSE } else { COL_LIME };
             fill_round_rect(
                 dc,
                 self.s(180),
-                self.s(184),
+                self.s(154),
                 self.s(286),
-                self.s(250),
+                self.s(214),
                 self.s(8),
                 COL_INSET,
-                COL_LIME,
+                latest_col,
             );
             draw_text(
                 dc,
-                "LATEST",
+                if is_critical { "REQUIRED" } else { "LATEST" },
                 self.s(180),
-                self.s(190),
+                self.s(159),
                 self.s(286),
-                self.s(208),
+                self.s(175),
                 self.fonts.mono_tiny,
-                COL_LIME,
+                latest_col,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
                 dc,
                 &info.latest_version,
                 self.s(180),
-                self.s(208),
+                self.s(175),
                 self.s(286),
-                self.s(244),
+                self.s(209),
                 self.fonts.ver,
-                COL_LIME,
+                latest_col,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 
-        // --- Primary CTA Button: Open Release on GitHub (y = 282..326) ---
+        // --- Short Release Message Card from GitHub `[...]` tag (y = 232..284) ---
+        unsafe {
+            if let Some(ref msg) = info.message {
+                fill_round_rect(
+                    dc,
+                    self.s(22),
+                    self.s(232),
+                    self.s(298),
+                    self.s(284),
+                    self.s(8),
+                    COL_INSET,
+                    if is_critical { COL_ROSE } else { COL_PURPLE },
+                );
+                fill_rect(
+                    dc,
+                    self.s(23),
+                    self.s(237),
+                    self.s(26).max(self.s(23) + 3),
+                    self.s(279),
+                    accent,
+                );
+                draw_text(
+                    dc,
+                    if is_critical { "REQUIRED NOTICE" } else { "WHAT'S NEW" },
+                    self.s(34),
+                    self.s(236),
+                    self.s(290),
+                    self.s(249),
+                    self.fonts.mono_tiny,
+                    accent,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    msg,
+                    self.s(34),
+                    self.s(250),
+                    self.s(290),
+                    self.s(280),
+                    self.fonts.small,
+                    COL_BRIGHT,
+                    DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            } else {
+                fill_round_rect(
+                    dc,
+                    self.s(22),
+                    self.s(240),
+                    self.s(298),
+                    self.s(276),
+                    self.s(8),
+                    COL_INSET,
+                    if is_critical { COL_ROSE } else { COL_BORDER },
+                );
+                draw_text(
+                    dc,
+                    if is_critical {
+                        "This version is outdated and must be updated"
+                    } else {
+                        "Recommended fixes & optimizations available"
+                    },
+                    self.s(28),
+                    self.s(240),
+                    self.s(292),
+                    self.s(276),
+                    self.fonts.small,
+                    if is_critical { COL_BRIGHT } else { COL_MUTED },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- Primary CTA Button: Open Release on GitHub (y = 294..336) ---
         let open_hov = self.hover == HitZone::UpdateOpenBtn;
-        let open_bg = if open_hov { COL_PURPLE } else { COL_SKY };
+        let open_bg = if is_critical {
+            if open_hov { COL_PURPLE } else { COL_ROSE }
+        } else if open_hov {
+            COL_PURPLE
+        } else {
+            COL_SKY
+        };
         unsafe {
             fill_round_rect(
                 dc,
                 self.s(22),
-                self.s(282),
+                self.s(294),
                 self.s(298),
-                self.s(326),
+                self.s(336),
                 self.s(8),
                 open_bg,
                 open_bg,
@@ -962,47 +1244,71 @@ impl UiState {
                 dc,
                 "Open Release on GitHub  ↗",
                 self.s(22),
-                self.s(282),
+                self.s(294),
                 self.s(298),
-                self.s(326),
+                self.s(336),
                 self.fonts.title,
                 COL_BG,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 
-        // --- Secondary Button: Continue to App (y = 336..374) ---
-        let dis_hov = self.hover == HitZone::UpdateDismissBtn;
+        // --- Secondary Area: Continue button (Recommended) OR Mandatory lock notice (Critical) (y = 346..382) ---
         unsafe {
-            fill_round_rect(
-                dc,
-                self.s(22),
-                self.s(336),
-                self.s(298),
-                self.s(374),
-                self.s(8),
-                if dis_hov { COL_HOVER } else { COL_SURFACE },
-                if dis_hov { COL_SKY } else { COL_BORDER },
-            );
-            draw_text(
-                dc,
-                "Continue to Phoenix Stereo",
-                self.s(22),
-                self.s(336),
-                self.s(298),
-                self.s(374),
-                self.fonts.bold,
-                COL_BRIGHT,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
+            if is_critical {
+                fill_round_rect(
+                    dc,
+                    self.s(22),
+                    self.s(346),
+                    self.s(298),
+                    self.s(382),
+                    self.s(8),
+                    COL_INSET,
+                    COL_BORDER,
+                );
+                draw_text(
+                    dc,
+                    "Update required to continue using Phoenix Stereo",
+                    self.s(26),
+                    self.s(346),
+                    self.s(294),
+                    self.s(382),
+                    self.fonts.small,
+                    COL_GOLD,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            } else {
+                let dis_hov = self.hover == HitZone::UpdateDismissBtn;
+                fill_round_rect(
+                    dc,
+                    self.s(22),
+                    self.s(346),
+                    self.s(298),
+                    self.s(382),
+                    self.s(8),
+                    if dis_hov { COL_HOVER } else { COL_SURFACE },
+                    if dis_hov { COL_SKY } else { COL_BORDER },
+                );
+                draw_text(
+                    dc,
+                    "Continue to Phoenix Stereo",
+                    self.s(22),
+                    self.s(346),
+                    self.s(298),
+                    self.s(382),
+                    self.fonts.bold,
+                    COL_BRIGHT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
 
             draw_text(
                 dc,
-                "Run update.ps1 or download the release zip to update",
+                "Run update.bat or download the release zip to update",
                 self.s(16),
-                self.s(386),
+                self.s(390),
                 self.s(304),
-                self.s(404),
+                self.s(408),
                 self.fonts.small,
                 COL_SUBTLE,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1107,7 +1413,11 @@ impl UiState {
         }
 
         // --- Live Signal Card (y = 48..110) ---
-        let codec_line = if self.telemetry.active {
+        let codec_line = if self.telemetry.hook_conflict {
+            "Leetcord already hooked audio (close one)".to_string()
+        } else if self.telemetry.waiting_media {
+            "Waiting for Discord voice engine to load...".to_string()
+        } else if self.telemetry.active {
             let toc_st = (self.telemetry.toc & 0x04) != 0;
             let mode = if self.cfg.force_celt { "CELT" } else { "AUTO" };
             let bw = if self.cfg.fullband { "FB" } else { "WB" };
@@ -1124,16 +1434,21 @@ impl UiState {
                 if toc_st { " ST" } else { " MO" },
                 self.telemetry.frame_bytes
             )
+        } else if self.telemetry.hooks_active > 0 {
+            format!(
+                "{}/{} hooks armed · Join a voice channel",
+                self.telemetry.hooks_active, self.telemetry.hooks_total
+            )
         } else {
             "Join a voice channel for live stereo meters".to_string()
         };
         unsafe {
             fill_round_rect(dc, self.s(12), self.s(48), self.s(308), self.s(110), self.s(8), COL_SURFACE, COL_BORDER);
-            draw_text(dc, &codec_line, self.s(20), self.s(53), self.s(300), self.s(70), self.fonts.small, if self.telemetry.active { COL_BRIGHT } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            draw_text(dc, &codec_line, self.s(20), self.s(53), self.s(300), self.s(70), self.fonts.small, if self.telemetry.hook_conflict { COL_ROSE } else if self.telemetry.active { COL_BRIGHT } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             draw_text(dc, "L", self.s(20), self.s(72), self.s(32), self.s(86), self.fonts.mono_tiny, COL_SKY, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            self.paint_bar(dc, self.s(34), self.s(75), self.s(264), self.s(7), self.meter_l, COL_SKY);
+            self.paint_bar(dc, self.s(34), self.s(75), self.s(264), self.s(7), self.meter_l, self.peak_hold_l, COL_SKY);
             draw_text(dc, "R", self.s(20), self.s(88), self.s(32), self.s(102), self.fonts.mono_tiny, COL_PURPLE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            self.paint_bar(dc, self.s(34), self.s(91), self.s(264), self.s(7), self.meter_r, COL_PURPLE);
+            self.paint_bar(dc, self.s(34), self.s(91), self.s(264), self.s(7), self.meter_r, self.peak_hold_r, COL_PURPLE);
         }
 
         // --- Master Stereo Card (y = 116..154) ---
@@ -1171,8 +1486,12 @@ impl UiState {
         };
         unsafe {
             fill_round_rect(dc, self.s(12), self.s(162), self.s(308), self.s(244), self.s(8), COL_SURFACE, COL_BORDER);
-            draw_text(dc, "Volume Booster", self.s(20), self.s(168), self.s(180), self.s(186), self.fonts.bold, COL_BRIGHT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            draw_text(dc, &gain_text, self.s(180), self.s(168), self.s(300), self.s(186), self.fonts.mono_bold, gain_col, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            draw_text(dc, "Volume Booster", self.s(20), self.s(168), self.s(160), self.s(186), self.fonts.bold, COL_BRIGHT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if self.telemetry.clipping {
+                fill_round_rect(dc, self.s(190), self.s(170), self.s(236), self.s(184), self.s(4), COL_INSET, COL_ROSE);
+                draw_text(dc, "LIMIT", self.s(190), self.s(170), self.s(236), self.s(184), self.fonts.mono_tiny, COL_ROSE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            draw_text(dc, &gain_text, self.s(238), self.s(168), self.s(300), self.s(186), self.fonts.mono_bold, gain_col, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
         // 5 gain preset pills
@@ -1265,7 +1584,17 @@ impl UiState {
         }
     }
 
-    unsafe fn paint_bar(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32, level: f32, base_col: COLORREF) {
+    unsafe fn paint_bar(
+        &self,
+        dc: HDC,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        level: f32,
+        peak_hold: f32,
+        base_col: COLORREF,
+    ) {
         unsafe { fill_round_rect(dc, x, y, x + w, y + h, h, COL_INSET, COL_INSET) };
         let fill_w = ((w as f32) * level.clamp(0.0, 1.0)) as i32;
         if fill_w >= 2 {
@@ -1277,6 +1606,11 @@ impl UiState {
                 base_col
             };
             unsafe { fill_round_rect(dc, x, y, x + fill_w.min(w), y + h, h, col, col) };
+        }
+        if peak_hold > 0.03 && w >= 60 {
+            let px = x + (((w - 2) as f32) * peak_hold.clamp(0.0, 1.0)) as i32;
+            let pcol = if peak_hold > 0.92 { COL_ROSE } else { COL_BRIGHT };
+            unsafe { fill_rect(dc, px, y, px + self.s(2).max(2), y + h, pcol) };
         }
     }
 
@@ -1371,7 +1705,7 @@ unsafe extern "system" fn ui_thread_proc(_param: *mut c_void) -> DWORD {
             b'S' as UINT,
         );
         SetTimer(hwnd, TIMER_SYNC, 150, core::ptr::null());
-        SetTimer(hwnd, TIMER_TELEMETRY, 50, core::ptr::null());
+        SetTimer(hwnd, TIMER_TELEMETRY, 500, core::ptr::null());
         (*state_ptr).sync_with_owner(true);
     }
 
@@ -1457,7 +1791,7 @@ unsafe extern "system" fn wnd_proc(
             let ly = state.to_logical(py);
 
             if state.dragging_slider {
-                state.set_gain_from_logical_x(lx);
+                state.set_gain_from_logical_x(lx, false);
                 return 0;
             }
 
@@ -1509,7 +1843,7 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         state.dragging_slider = true;
                         unsafe { SetCapture(hwnd) };
-                        state.set_gain_from_logical_x(lx);
+                        state.set_gain_from_logical_x(lx, false);
                     }
                 }
                 HitZone::HeaderDrag | HitZone::PillBody => {
@@ -1530,10 +1864,13 @@ unsafe extern "system" fn wnd_proc(
             if state.dragging_slider {
                 state.dragging_slider = false;
                 unsafe { ReleaseCapture() };
+                if state.slider_dirty {
+                    state.commit_config();
+                }
                 return 0;
             }
             if state.dragging_window {
-                let was_pill = state.cfg.ui_minimized;
+                let was_pill = state.is_minimized();
                 let moved = state.drag_moved;
                 state.dragging_window = false;
                 state.drag_moved = false;
@@ -1561,8 +1898,26 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_MOUSEWHEEL => {
+            if !state.is_minimized() && !(state.update_screen && state.update_info.is_some()) {
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe { ScreenToClient(hwnd, &mut pt) };
+                let lx = state.to_logical(pt.x);
+                let ly = state.to_logical(pt.y);
+                if in_rect(lx, ly, 12, 162, 308, 244) {
+                    let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
+                    let step = if (wparam & MK_SHIFT) != 0 { 3 } else { 1 };
+                    let delta = if wheel_delta > 0 { step } else { -step };
+                    state.adjust_gain_by(delta);
+                }
+            }
+            0
+        }
         WM_RBUTTONUP => {
-            if state.cfg.ui_minimized {
+            if state.is_minimized() {
                 unsafe { state.handle_click(HitZone::BtnHide) };
             }
             0
@@ -1578,6 +1933,7 @@ unsafe extern "system" fn wnd_proc(
                 UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let mut boxed = Box::from_raw(ptr);
+                boxed.backbuf.destroy();
                 boxed.fonts.destroy();
                 PostQuitMessage(0);
             }
@@ -1647,6 +2003,25 @@ unsafe fn find_main_phoenix_window(self_hwnd: HWND) -> HWND {
     ctx.best_hwnd
 }
 
+unsafe fn get_window_dpi(hwnd: HWND) -> i32 {
+    type FnGetDpiForWindow = unsafe extern "system" fn(HWND) -> UINT;
+    if !hwnd.is_null() {
+        let user32_w = wide_z("user32.dll");
+        let h = unsafe { GetModuleHandleW(user32_w.as_ptr()) };
+        if !h.is_null() {
+            let p = unsafe { GetProcAddress(h, b"GetDpiForWindow\0".as_ptr()) };
+            if !p.is_null() {
+                let f: FnGetDpiForWindow = unsafe { core::mem::transmute(p) };
+                let dpi = unsafe { f(hwnd) } as i32;
+                if (72..=384).contains(&dpi) {
+                    return dpi;
+                }
+            }
+        }
+    }
+    unsafe { get_system_dpi() }
+}
+
 unsafe fn get_system_dpi() -> i32 {
     let dc = unsafe { GetDC(core::ptr::null_mut()) };
     if dc.is_null() {
@@ -1686,7 +2061,6 @@ fn open_url_in_browser(url: &str) {
 }
 
 unsafe fn fill_rect(dc: HDC, l: i32, t: i32, r: i32, b: i32, color: COLORREF) {
-    let brush = unsafe { CreateSolidBrush(color) };
     let rc = RECT {
         left: l,
         top: t,
@@ -1694,20 +2068,22 @@ unsafe fn fill_rect(dc: HDC, l: i32, t: i32, r: i32, b: i32, color: COLORREF) {
         bottom: b,
     };
     unsafe {
+        let brush = GetStockObject(DC_BRUSH);
+        let old_brush = SelectObject(dc, brush);
+        SetDCBrushColor(dc, color);
         FillRect(dc, &rc, brush);
-        DeleteObject(brush);
+        SelectObject(dc, old_brush);
     }
 }
 
 unsafe fn stroke_rect(dc: HDC, l: i32, t: i32, r: i32, b: i32, color: COLORREF) {
-    let pen = unsafe { CreatePen(PS_SOLID, 1, color) };
-    let old_pen = unsafe { SelectObject(dc, pen) };
-    let old_brush = unsafe { SelectObject(dc, GetStockObject(NULL_BRUSH)) };
     unsafe {
+        let old_pen = SelectObject(dc, GetStockObject(DC_PEN));
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        SetDCPenColor(dc, color);
         Rectangle(dc, l, t, r + 1, b + 1);
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
-        DeleteObject(pen);
     }
 }
 
@@ -1721,28 +2097,25 @@ unsafe fn fill_round_rect(
     fill: COLORREF,
     border: COLORREF,
 ) {
-    let brush = unsafe { CreateSolidBrush(fill) };
-    let pen = unsafe { CreatePen(PS_SOLID, 1, border) };
-    let old_brush = unsafe { SelectObject(dc, brush) };
-    let old_pen = unsafe { SelectObject(dc, pen) };
     unsafe {
+        let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        let old_pen = SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCBrushColor(dc, fill);
+        SetDCPenColor(dc, border);
         RoundRect(dc, l, t, r, b, radius, radius);
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
-        DeleteObject(pen);
-        DeleteObject(brush);
     }
 }
 
 unsafe fn fill_circle(dc: HDC, x: i32, y: i32, d: i32, color: COLORREF) {
-    let brush = unsafe { CreateSolidBrush(color) };
-    let old_brush = unsafe { SelectObject(dc, brush) };
-    let old_pen = unsafe { SelectObject(dc, GetStockObject(NULL_PEN)) };
     unsafe {
+        let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        SetDCBrushColor(dc, color);
         Ellipse(dc, x, y, x + d + 1, y + d + 1);
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
-        DeleteObject(brush);
     }
 }
 

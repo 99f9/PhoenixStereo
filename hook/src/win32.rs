@@ -88,8 +88,11 @@ pub const WM_LBUTTONDOWN: UINT = 0x0201;
 pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
 pub const WM_RBUTTONUP: UINT = 0x0205;
+pub const WM_MOUSEWHEEL: UINT = 0x020A;
 pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_HOTKEY: UINT = 0x0312;
+
+pub const MK_SHIFT: usize = 0x0004;
 
 pub const MA_NOACTIVATE: LRESULT = 3;
 
@@ -111,6 +114,8 @@ pub const TRANSPARENT: i32 = 1;
 pub const PS_SOLID: i32 = 0;
 pub const NULL_PEN: i32 = 8;
 pub const NULL_BRUSH: i32 = 5;
+pub const DC_BRUSH: i32 = 18;
+pub const DC_PEN: i32 = 19;
 pub const SRCCOPY: DWORD = 0x00CC_0020;
 pub const LOGPIXELSX: i32 = 88;
 
@@ -128,8 +133,10 @@ pub const DT_LEFT: UINT = 0x0000_0000;
 pub const DT_CENTER: UINT = 0x0000_0001;
 pub const DT_RIGHT: UINT = 0x0000_0002;
 pub const DT_VCENTER: UINT = 0x0000_0004;
+pub const DT_WORDBREAK: UINT = 0x0000_0010;
 pub const DT_SINGLELINE: UINT = 0x0000_0020;
 pub const DT_NOPREFIX: UINT = 0x0000_0800;
+pub const DT_END_ELLIPSIS: UINT = 0x0000_8000;
 
 // DWM attributes (Windows 11 rounded corners + border)
 pub const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
@@ -229,11 +236,13 @@ unsafe extern "system" {
     ) -> HANDLE;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HMODULE;
+    pub fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> *const c_void;
     pub fn GetModuleFileNameW(hModule: HMODULE, lpFilename: *mut u16, nSize: DWORD) -> DWORD;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThreadId() -> DWORD;
     pub fn GetTickCount64() -> u64;
+    pub fn Sleep(dwMilliseconds: DWORD);
     pub fn VirtualAlloc(
         lpAddress: *mut c_void,
         dwSize: usize,
@@ -312,6 +321,7 @@ unsafe extern "system" {
     pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
@@ -367,6 +377,8 @@ unsafe extern "system" {
     pub fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
     pub fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HPEN;
     pub fn GetStockObject(i: i32) -> HGDIOBJ;
+    pub fn SetDCBrushColor(hdc: HDC, color: COLORREF) -> COLORREF;
+    pub fn SetDCPenColor(hdc: HDC, color: COLORREF) -> COLORREF;
     pub fn RoundRect(
         hdc: HDC,
         left: i32,

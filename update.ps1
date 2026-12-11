@@ -28,6 +28,7 @@ param(
     [switch]$Force,
     [switch]$CheckOnly,
     [switch]$RestartDiscord,
+    [switch]$NoPause,
     [string]$Tag = "",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "PhoenixStereo")
 )
@@ -80,7 +81,10 @@ function Get-InstalledVersion([string]$dir) {
     $exe = Join-Path $dir $ExeName
     if (Test-Path $exe) {
         try {
-            $firstLine = (& $exe --help 2>$null | Select-Object -First 1) -as [string]
+            $firstLine = (& $exe --version 2>$null | Select-Object -First 1) -as [string]
+            if (-not $firstLine) {
+                $firstLine = (& $exe --help 2>$null | Select-Object -First 1) -as [string]
+            }
             if ($firstLine -and $firstLine -match "v(\d+\.\d+(?:\.\d+)?)") {
                 return "v$($Matches[1])"
             }
@@ -95,11 +99,12 @@ function Get-InstalledVersion([string]$dir) {
 }
 
 function Get-PhoenixProcesses {
-    Get-Process -Name "Discord" -ErrorAction SilentlyContinue | Where-Object {
+    Get-Process -Name "Discord", "DiscordPTB", "DiscordCanary" -ErrorAction SilentlyContinue | Where-Object {
         try {
             $p = $_.Path
             if (-not $p) { return $false }
             $dir = Split-Path -Parent $p
+            (Test-Path (Join-Path $dir "discord_media_core.dll")) -or
             (Test-Path (Join-Path $dir "Discord Phoenix Crash Handler.exe")) -or
             (Test-Path (Join-Path $dir "discord_media.exe"))
         } catch { $false }
@@ -222,6 +227,7 @@ try {
     $newExe = Get-ChildItem -Path $stageDir -Filter $ExeName -Recurse -File | Select-Object -First 1
     $newDll = Get-ChildItem -Path $stageDir -Filter $DllName -Recurse -File | Select-Object -First 1
     $newUpd = Get-ChildItem -Path $stageDir -Filter "update.ps1" -Recurse -File | Select-Object -First 1
+    $newUpdBat = Get-ChildItem -Path $stageDir -Filter "update.bat" -Recurse -File | Select-Object -First 1
 
     if (-not $newExe -or -not $newDll) {
         Write-Err "Downloaded release archive is missing $ExeName or $DllName."
@@ -277,6 +283,10 @@ try {
             Copy-Item -Path $newUpd.FullName -Destination $destUpd -Force -ErrorAction SilentlyContinue
         }
     }
+    if ($newUpdBat) {
+        $destUpdBat = Join-Path $InstallDir "update.bat"
+        Copy-Item -Path $newUpdBat.FullName -Destination $destUpdBat -Force -ErrorAction SilentlyContinue
+    }
     Set-Content -Path (Join-Path $InstallDir "version.txt") -Value $latestTag -Encoding ASCII
 
     Write-Ok "Updated Phoenix Stereo to $latestTag in $InstallDir (settings preserved)."
@@ -292,4 +302,4 @@ try {
     }
 }
 
-pause
+if (-not $NoPause) { pause }

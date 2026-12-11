@@ -1,0 +1,5 @@
+/target/
+/dist/
+*.zip
+phoenix_stereo.log
+phoenix_stereo.ini
