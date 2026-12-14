@@ -1,20 +1,23 @@
 //! Discord Phoenix Stereo Audio Hook DLL (`phoenix_stereo_hook.dll`).
 //!
-//! Hooks nine verified entry points inside `discord_media_core.dll` (Official Discord Phoenix 2.0)
-//! or `Discord.exe` / `discord_media.exe` (Legacy Beta / out-of-process mode) and hosts an
-//! optional native Tokyo Night docked overlay UI owned by Discord Phoenix's main window:
-//!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x73c / +0x74c) 1 -> 2
-//!   2. `AudioDeviceManager::reopen_device` -> forces `capture_format.channels` (+0x73c / +0x74c) 1 -> 2
+//! Hooks ten verified entry points inside `discord_media_core.dll` (Official Discord Phoenix 2.0)
+//! or nine inside `Discord.exe` / `discord_media.exe` (Legacy Beta / out-of-process mode) and hosts
+//! an optional native Tokyo Night docked overlay UI owned by Discord Phoenix's main window:
+//!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x73c / +0x824) 1 -> 2
+//!   2. `AudioDeviceManager::reopen_device` -> forces `capture_format.channels` (+0x73c / +0x824) 1 -> 2
 //!   3. `Conn::set_codecs`                  -> forces `selection.stereo_send = true` (+0x58)
 //!   4. `OpusEncoder::new`                  -> guarantees stereo (2ch + OPUS_APPLICATION_AUDIO)
 //!   5. `opus_encoder_create`               -> applies bitrate/CBR/CELT/Music/Fullband/DTX/C10/24-bit
 //!   6. `opus_encoder_ctl`                  -> prevents runtime downgrades of stereo/bitrate/mode ctls
 //!   7. `VoiceProcessingStage::configure`   -> forces `multi_channel_capture = true` (+0x67b)
 //!   8. `AudioProcessing::process_capture`  -> preserves L/R separation if APM/Krisp collapses stereo
-//!   9. `opus_encode_float`                 -> live mid-call CTL re-apply & L/R stereo telemetry
+//!   9. `opus_encode_float`                 -> live mid-call CTL re-apply, DSP chain & L/R telemetry
+//!  10. `TapProducer::push` (Phoenix 2.0)   -> downmixes 2ch -> 1ch for mono taps (fixes Mic Test pitch)
 
+mod dsp;
 mod trampoline;
 mod ui;
+mod wasapi;
 mod win32;
 
 use core::ffi::c_void;
@@ -97,6 +100,7 @@ static WAITING_FOR_MEDIA: AtomicBool = AtomicBool::new(false);
 static HOOK_CONFLICT: AtomicBool = AtomicBool::new(false);
 static CRITICAL_UPDATE_LOCK: AtomicBool = AtomicBool::new(false);
 static HOOKS_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+static HOOKS_TOTAL_COUNT: AtomicU32 = AtomicU32::new(ResolvedStereo::TOTAL_HOOKS as u32);
 static ENCODER_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 static ORIG_CONN_SET_CODECS: AtomicUsize = AtomicUsize::new(0);
@@ -108,14 +112,18 @@ static ORIG_VOICE_PROC_CONFIGURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_APM_PROCESS_CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_OPEN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_REOPEN: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TAP_PRODUCER_PUSH: AtomicUsize = AtomicUsize::new(0);
 
-// Auto-extracted `AudioDeviceManager` capture_format offsets (0x738/0x73c on 2.0, 0x748/0x74c on Beta)
+// Auto-extracted `AudioDeviceManager` capture_format offsets (0x738/0x820 on 2.0, 0x748 on Beta)
 static CAPTURE_SR_OFF: AtomicUsize = AtomicUsize::new(0x748);
 static CAPTURE_CH_OFF: AtomicUsize = AtomicUsize::new(0x74c);
+// Auto-extracted `TapProducer::channels` (`u16`) offset (+0x20 on Phoenix 2.0)
+static TAP_CH_OFF: AtomicUsize = AtomicUsize::new(0x20);
 
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // Config generation counter for lock-free live mid-call Opus CTL updates on the audio thread
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
@@ -135,24 +143,17 @@ fn db_to_linear(db: i16) -> f32 {
     }
 }
 
-#[inline]
-fn soft_limit(v: f32) -> (f32, bool) {
-    let a = v.abs();
-    if a <= 0.985 {
-        (v, false)
-    } else {
-        (
-            v.signum() * (0.985 + 0.015 * ((a - 0.985) / 0.015).tanh()),
-            true,
-        )
-    }
-}
+// Persistent audio-thread DSP state (exclusively accessed by the Opus encoder audio thread).
+static mut AUDIO_DSP_STATE: dsp::DspState = dsp::DspState::new();
 
 // Live telemetry read by the overlay UI timer (lock-free)
 static LAST_ENCODE_TICK: AtomicU64 = AtomicU64::new(0);
 static LAST_CLIP_TICK: AtomicU64 = AtomicU64::new(0);
 static LAST_PEAK_L: AtomicU32 = AtomicU32::new(0);
 static LAST_PEAK_R: AtomicU32 = AtomicU32::new(0);
+static LAST_CORRELATION: AtomicU32 = AtomicU32::new(0);
+static LAST_BITRATE_KBPS: AtomicU32 = AtomicU32::new(0);
+static LAST_GATE_CLOSED: AtomicBool = AtomicBool::new(false);
 static LAST_CAPTURE_CH: AtomicU32 = AtomicU32::new(0);
 static LAST_FRAME_BYTES: AtomicU32 = AtomicU32::new(0);
 static LAST_TOC: AtomicU32 = AtomicU32::new(0);
@@ -163,8 +164,12 @@ static DLL_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 static CONFIG_CACHE: OnceLock<Mutex<StereoConfig>> = OnceLock::new();
 static LAST_INI_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
-static UPDATE_INFO: OnceLock<UpdateInfo> = OnceLock::new();
+static UPDATE_INFO: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
 static UPDATE_READY: AtomicBool = AtomicBool::new(false);
+static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
+static UPDATE_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static UPDATE_STATUS_MSG: OnceLock<Mutex<String>> = OnceLock::new();
+static UPDATE_STAGED_READY: AtomicBool = AtomicBool::new(false);
 
 // Lock-free tracker of stereo (2-channel) OpusEncoder* pointers so ctl overrides
 // never touch unrelated 1-channel encoders (e.g., voice-message / clip recorders).
@@ -226,7 +231,7 @@ fn rotate_log_if_large() {
     }
 }
 
-fn log_line(msg: &str) {
+pub(crate) fn log_line(msg: &str) {
     let _guard = LOG_LOCK.lock();
     let dir = match DLL_DIR.get() {
         Some(d) => d,
@@ -246,6 +251,7 @@ fn log_line(msg: &str) {
 fn publish_hot_config(cfg: &StereoConfig) {
     HOT_CFG.store(HotConfig::pack(cfg), Ordering::Release);
     GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
+    dsp::HotDspConfig::store_from(cfg);
 }
 
 /// Reloads `phoenix_stereo.ini` only when its modification timestamp has changed on disk
@@ -298,12 +304,13 @@ pub(crate) fn get_config() -> StereoConfig {
     StereoConfig::default()
 }
 
-/// Lock-free live gain preview while dragging the slider (zero disk I/O, zero log spam).
-pub(crate) fn apply_gain_live(gain_db: i16) {
-    GAIN_MULT_BITS.store(db_to_linear(gain_db).to_bits(), Ordering::Release);
+/// Lock-free live DSP preview while dragging Gain / Width / Balance / EQ sliders (zero disk I/O).
+pub(crate) fn apply_dsp_live(cfg: &StereoConfig) {
+    dsp::HotDspConfig::store_from(cfg);
+    GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
     if let Some(lock) = CONFIG_CACHE.get() {
         if let Ok(mut guard) = lock.lock() {
-            guard.gain_db = gain_db;
+            *guard = cfg.clone();
         }
     }
 }
@@ -360,15 +367,134 @@ pub(crate) fn update_config(cfg: StereoConfig) {
     }
 }
 
+fn set_update_status(msg: impl Into<String>) {
+    let lock = UPDATE_STATUS_MSG.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = lock.lock() {
+        *g = msg.into();
+    }
+}
+
+pub(crate) fn update_status_snapshot() -> (bool, bool, bool, String) {
+    let checking = UPDATE_CHECKING.load(Ordering::Acquire);
+    let downloading = UPDATE_DOWNLOADING.load(Ordering::Acquire);
+    let staged = UPDATE_STAGED_READY.load(Ordering::Acquire);
+    let msg = UPDATE_STATUS_MSG
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    (checking, downloading, staged, msg)
+}
+
 pub(crate) fn available_update() -> Option<UpdateInfo> {
     if UPDATE_READY.load(Ordering::Acquire) {
-        UPDATE_INFO.get().cloned()
+        UPDATE_INFO
+            .get()
+            .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
     } else {
         None
     }
 }
 
+pub(crate) fn trigger_update_check_async() {
+    if UPDATE_CHECKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    set_update_status("Checking GitHub...");
+    unsafe {
+        let h = CreateThread(
+            core::ptr::null_mut(),
+            0,
+            update_check_thread,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        if !h.is_null() {
+            CloseHandle(h);
+        } else {
+            UPDATE_CHECKING.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn trigger_one_click_update() {
+    let Some(info) = available_update() else {
+        return;
+    };
+    let Some(dir) = DLL_DIR.get().cloned() else {
+        set_update_status("Install directory unknown");
+        return;
+    };
+
+    // If already staged, launch the swapper immediately!
+    if UPDATE_STAGED_READY.load(Ordering::Acquire)
+        || updater::staged_update_version(&dir).as_deref() == Some(info.latest_version.as_str())
+    {
+        UPDATE_STAGED_READY.store(true, Ordering::Release);
+        match updater::launch_staged_update_installer(&dir) {
+            Ok(()) => {
+                set_update_status("Update applied! Restart Discord to load new version.");
+                log_line("Launched staged update installer (restarting phoenix-stereo watcher).");
+            }
+            Err(e) => {
+                set_update_status(format!("Apply failed: {e}"));
+                log_line(&format!("ERROR launching staged update installer: {e}"));
+            }
+        }
+        return;
+    }
+
+    if UPDATE_DOWNLOADING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    set_update_status(format!("Downloading {}...", info.latest_version));
+
+    let zip_url = info.zip_download_url.clone().unwrap_or_else(|| {
+        format!(
+            "https://github.com/{}/{}/releases/download/{}/PhoenixStereo-{}-win64.zip",
+            updater::GITHUB_OWNER,
+            updater::GITHUB_REPO,
+            info.latest_version,
+            info.latest_version
+        )
+    });
+    let latest_ver = info.latest_version.clone();
+
+    std::thread::spawn(move || {
+        match updater::download_and_stage_update(&zip_url, &latest_ver, &dir) {
+            Ok(_) => {
+                UPDATE_STAGED_READY.store(true, Ordering::Release);
+                log_line(&format!("Staged {latest_ver} into pending_update/"));
+                // Immediately run the swapper so it is truly 1-click!
+                match updater::launch_staged_update_installer(&dir) {
+                    Ok(()) => {
+                        set_update_status(format!(
+                            "Installed {latest_ver}! Restart Discord to finish."
+                        ));
+                        log_line(&format!(
+                            "1-click update to {latest_ver} applied cleanly."
+                        ));
+                    }
+                    Err(e) => {
+                        set_update_status(format!("Staged {latest_ver} (apply failed: {e})"));
+                    }
+                }
+            }
+            Err(e) => {
+                set_update_status(format!("Download failed: {e}"));
+                log_line(&format!("1-click update failed: {e}"));
+            }
+        }
+        UPDATE_DOWNLOADING.store(false, Ordering::Release);
+    });
+}
+
 unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
+    if let Some(dir) = DLL_DIR.get() {
+        if updater::staged_update_version(dir).is_some() {
+            UPDATE_STAGED_READY.store(true, Ordering::Release);
+        }
+    }
     match updater::check_for_update() {
         UpdateCheckResult::UpdateAvailable(info) => {
             let note = info
@@ -378,11 +504,11 @@ unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
                 .unwrap_or_default();
             match info.importance {
                 UpdateImportance::Hotfix => {
-                    // Hotfix / early fix: completely silent in the overlay UI.
                     log_line(&format!(
                         "Update available [HOTFIX - silent in UI]: {} -> {} ({}){note}",
                         info.current_version, info.latest_version, info.release_url
                     ));
+                    set_update_status(format!("Hotfix {} available", info.latest_version));
                 }
                 UpdateImportance::Critical => {
                     CRITICAL_UPDATE_LOCK.store(true, Ordering::Release);
@@ -391,16 +517,24 @@ unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
                         "CRITICAL UPDATE REQUIRED: {} -> {} ({}){note} - stereo disabled until updated",
                         info.current_version, info.latest_version, info.release_url
                     ));
-                    let _ = UPDATE_INFO.set(info);
+                    let lock = UPDATE_INFO.get_or_init(|| Mutex::new(None));
+                    if let Ok(mut g) = lock.lock() {
+                        *g = Some(info);
+                    }
                     UPDATE_READY.store(true, Ordering::Release);
+                    set_update_status("Critical update required");
                 }
                 UpdateImportance::Recommended => {
                     log_line(&format!(
                         "Update available [RECOMMENDED]: {} -> {} ({}){note}",
                         info.current_version, info.latest_version, info.release_url
                     ));
-                    let _ = UPDATE_INFO.set(info);
+                    let lock = UPDATE_INFO.get_or_init(|| Mutex::new(None));
+                    if let Ok(mut g) = lock.lock() {
+                        *g = Some(info);
+                    }
                     UPDATE_READY.store(true, Ordering::Release);
+                    set_update_status("Update available");
                 }
             }
         }
@@ -409,14 +543,18 @@ unsafe extern "system" fn update_check_thread(_param: *mut c_void) -> DWORD {
                 "Update check: up to date (v{})",
                 updater::APP_VERSION
             ));
+            set_update_status(format!("Up to date (v{})", updater::APP_VERSION));
         }
         UpdateCheckResult::NoReleaseYet => {
             log_line("Update check: no published GitHub release found yet.");
+            set_update_status("No GitHub release yet");
         }
         UpdateCheckResult::Error(e) => {
             log_line(&format!("Update check skipped: {e}"));
+            set_update_status(format!("Check failed: {e}"));
         }
     }
+    UPDATE_CHECKING.store(false, Ordering::Release);
     0
 }
 
@@ -429,18 +567,29 @@ pub(crate) fn read_telemetry() -> ui::TelemetrySnapshot {
     ui::TelemetrySnapshot {
         active,
         clipping,
+        gate_closed: active && LAST_GATE_CLOSED.load(Ordering::Relaxed),
         true_stereo: LAST_TRUE_STEREO.load(Ordering::Relaxed),
         capture_ch: LAST_CAPTURE_CH.load(Ordering::Relaxed),
-        frame_bytes: LAST_FRAME_BYTES.load(Ordering::Relaxed),
+        bitrate_kbps: if active {
+            LAST_BITRATE_KBPS.load(Ordering::Relaxed)
+        } else {
+            0
+        },
         toc: LAST_TOC.load(Ordering::Relaxed) as u8,
         peak_l: f32::from_bits(LAST_PEAK_L.load(Ordering::Relaxed)),
         peak_r: f32::from_bits(LAST_PEAK_R.load(Ordering::Relaxed)),
+        correlation: if active {
+            f32::from_bits(LAST_CORRELATION.load(Ordering::Relaxed))
+        } else {
+            0.0
+        },
         apm_restored: APM_RESTORED_COUNT.load(Ordering::Relaxed),
         hooks_active: HOOKS_ACTIVE_COUNT.load(Ordering::Relaxed),
-        hooks_total: ResolvedStereo::TOTAL_HOOKS as u32,
+        hooks_total: HOOKS_TOTAL_COUNT.load(Ordering::Relaxed),
         waiting_media: WAITING_FOR_MEDIA.load(Ordering::Relaxed),
         hook_conflict: HOOK_CONFLICT.load(Ordering::Relaxed),
         encoder_epoch: ENCODER_EPOCH.load(Ordering::Acquire),
+        wasapi: wasapi::snapshot(),
     }
 }
 
@@ -479,6 +628,8 @@ type FnApmProcessCapture = unsafe extern "C" fn(
 type FnAudioDevOpen = unsafe extern "C" fn(this: *mut u8, dir: u8);
 type FnAudioDevReopen =
     unsafe extern "C" fn(this: *mut u8, dir: u8, a3: usize, a4: usize);
+type FnTapProducerPush =
+    unsafe extern "C" fn(tap: *mut u8, samples: *const f32, samples_len: usize, ts: u64);
 
 // ---------------------------------------------------------------------------
 // Shared Opus CTL applier (used at encoder creation AND live mid-call)
@@ -766,6 +917,49 @@ unsafe extern "C" fn detour_audio_dev_reopen(
     unsafe { orig(this, dir, a3, a4) };
 }
 
+/// Downmixes 2-channel interleaved 10ms/20ms capture buffers (960 / 1920 floats) to 1-channel
+/// mono (480 / 960 floats) whenever Discord pushes them into a 1-channel (`tap.channels == 1`)
+/// `TapProducer` with `ts == 0` (such as Discord's Mic Test voice monitor and mono capture taps).
+///
+/// Without this, `AudioPipeline::set_voice_monitor` creates a hardcoded 1-channel ring buffer
+/// whose mixer consumer always reads 480 mono floats per 10ms, so pushing 960 interleaved stereo
+/// floats makes Mic Test play back at 0.5x speed (one octave lower / heavy deep voice).
+unsafe extern "C" fn detour_tap_producer_push(
+    tap: *mut u8,
+    samples: *const f32,
+    samples_len: usize,
+    ts: u64,
+) {
+    let orig: FnTapProducerPush =
+        unsafe { core::mem::transmute(ORIG_TAP_PRODUCER_PUSH.load(Ordering::Acquire)) };
+
+    if ts == 0
+        && !tap.is_null()
+        && !samples.is_null()
+        && (samples_len == 960 || samples_len == 1920)
+    {
+        let ch_off = TAP_CH_OFF.load(Ordering::Relaxed);
+        let tap_ch = unsafe { *(tap.add(ch_off) as *const u16) };
+        if tap_ch == 1 {
+            let frames = samples_len / 2;
+            let mut mono_buf = [0.0f32; 960];
+            let src = unsafe { core::slice::from_raw_parts(samples, samples_len) };
+            for i in 0..frames {
+                mono_buf[i] = 0.5 * (src[i * 2] + src[i * 2 + 1]);
+            }
+            if TAP_DOWNMIX_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
+                log_line(&format!(
+                    "TapProducer::push: downmixing 2ch ({samples_len}) -> 1ch ({frames}) for mono voice_monitor/capture tap"
+                ));
+            }
+            unsafe { orig(tap, mono_buf.as_ptr(), frames, ts) };
+            return;
+        }
+    }
+
+    unsafe { orig(tap, samples, samples_len, ts) };
+}
+
 /// Computes `(peak_l, peak_r, peak_diff)` across an interleaved 2-channel f32 buffer.
 #[inline]
 fn stereo_metrics(interleaved: &[f32]) -> (f32, f32, f32) {
@@ -891,11 +1085,12 @@ unsafe extern "C" fn detour_opus_encode_float(
         }
     }
 
-    let mut metrics = (0.0f32, 0.0f32, 0.0f32);
+    let mut metrics = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut frame_idx = 0u64;
     let mut boosted_buf = [0.0f32; 5760];
     let mut effective_pcm = pcm;
     let mut clipped_any = false;
+    let mut gate_closed = false;
 
     if tracked && !pcm.is_null() && frame_size > 0 && frame_size <= 2880 {
         frame_idx = OPUS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -905,25 +1100,24 @@ unsafe extern "C" fn detour_opus_encode_float(
         let target_gain = f32::from_bits(GAIN_MULT_BITS.load(Ordering::Relaxed));
         let prev_gain = f32::from_bits(LAST_APPLIED_GAIN_BITS.load(Ordering::Relaxed));
         let ramping = (target_gain - prev_gain).abs() > 1e-4;
+        let dsp_cfg = dsp::HotDspConfig::load();
+        let run_dsp = hot.enabled
+            && (dsp_cfg.is_active() || ramping || (target_gain - 1.0).abs() > 1e-4);
 
-        let active_samples: &[f32] = if ramping || (target_gain - 1.0).abs() > 1e-4 {
-            // Smooth per-frame linear gain ramp eliminates zipper clicks when dragging the slider.
-            let step = if ramping {
-                (target_gain - prev_gain) / (frames as f32)
-            } else {
-                0.0
+        let active_samples: &[f32] = if run_dsp {
+            let res = unsafe {
+                let st_dsp = &mut *core::ptr::addr_of_mut!(AUDIO_DSP_STATE);
+                st_dsp.process_frame(
+                    src,
+                    &mut boosted_buf[..sample_count],
+                    frames,
+                    &dsp_cfg,
+                    prev_gain,
+                    target_gain,
+                )
             };
-            let mut g = if ramping { prev_gain } else { target_gain };
-            for i in 0..frames {
-                g += step;
-                let (l, cl) = soft_limit(src[i * 2] * g);
-                let (r, cr) = soft_limit(src[i * 2 + 1] * g);
-                boosted_buf[i * 2] = l;
-                boosted_buf[i * 2 + 1] = r;
-                if cl || cr {
-                    clipped_any = true;
-                }
-            }
+            clipped_any = res.clipped;
+            gate_closed = res.gate_closed;
             if ramping {
                 LAST_APPLIED_GAIN_BITS.store(target_gain.to_bits(), Ordering::Relaxed);
             }
@@ -933,14 +1127,16 @@ unsafe extern "C" fn detour_opus_encode_float(
             src
         };
 
-        metrics = stereo_metrics(active_samples);
+        metrics = dsp::stereo_metrics_full(active_samples);
         LAST_PEAK_L.store(metrics.0.to_bits(), Ordering::Relaxed);
         LAST_PEAK_R.store(metrics.1.to_bits(), Ordering::Relaxed);
+        LAST_GATE_CLOSED.store(gate_closed, Ordering::Relaxed);
         let peak_max = metrics.0.max(metrics.1);
-        // Only update stereo/dual-mono verdict when above noise floor so silence doesn't flicker UI.
+        // Only update stereo/dual-mono & correlation when above noise floor so silence doesn't flicker UI.
         if peak_max > 2e-4 {
             let is_stereo = metrics.2 > 1e-4 || metrics.2 > peak_max * 0.02;
             LAST_TRUE_STEREO.store(is_stereo, Ordering::Relaxed);
+            LAST_CORRELATION.store(metrics.3.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -949,7 +1145,13 @@ unsafe extern "C" fn detour_opus_encode_float(
     if tracked && nbytes > 0 && !data.is_null() {
         let now = unsafe { GetTickCount64() };
         let toc = unsafe { *data };
+        let kbps = if frame_size > 0 {
+            ((nbytes as u64) * 8 * 48_000 / (frame_size as u64) / 1000) as u32
+        } else {
+            0
+        };
         LAST_FRAME_BYTES.store(nbytes as u32, Ordering::Relaxed);
+        LAST_BITRATE_KBPS.store(kbps, Ordering::Relaxed);
         LAST_TOC.store(toc as u32, Ordering::Relaxed);
         LAST_ENCODE_TICK.store(now, Ordering::Release);
         if clipped_any {
@@ -968,8 +1170,8 @@ unsafe extern "C" fn detour_opus_encode_float(
                 "DUAL-MONO (L==R)"
             };
             log_line(&format!(
-                "opus_encode_float [stats]: frame={frame_size} bytes={nbytes} toc={toc:#04x} (stereo={toc_stereo} cfg={toc_cfg}) | peakL={:.4} peakR={:.4} diffLR={:.4} -> {verdict}",
-                metrics.0, metrics.1, metrics.2
+                "opus_encode_float [stats]: frame={frame_size} bytes={nbytes} (~{kbps}kbps) toc={toc:#04x} (stereo={toc_stereo} cfg={toc_cfg}) | peakL={:.4} peakR={:.4} corr={:+.2} -> {verdict}",
+                metrics.0, metrics.1, metrics.3
             ));
         }
     }
@@ -1092,26 +1294,14 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
         cfg.ui_enabled
     ));
 
-    // Start overlay UI and async update check immediately so the Tokyo Night pill appears
-    // even if `discord_media_core.dll` is loaded lazily after Discord Phoenix launches.
+    // Start overlay UI, WASAPI mic format probe, and async GitHub update check immediately.
+    wasapi::trigger_probe_async();
     if cfg.ui_enabled {
         ui::start_ui_thread(hmod);
-        log_line("Overlay UI active (click pill to expand, Alt+Shift+S to hide/show).");
+        log_line("Overlay UI active (Alt+Shift+S hide/show · Alt+Shift+T stereo · Alt+Shift+B boost · Alt+Shift+P profile).");
     }
 
-    unsafe {
-        let h_upd = CreateThread(
-            core::ptr::null_mut(),
-            0,
-            update_check_thread,
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-        );
-        if !h_upd.is_null() {
-            CloseHandle(h_upd);
-        }
-    }
+    trigger_update_check_async();
 
     let Some((mod_label, base, text_rva, text_len, resolved)) = (unsafe { locate_audio_module() }) else {
         if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && !HOOK_CONFLICT.load(Ordering::Acquire) {
@@ -1122,72 +1312,98 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
 
     CAPTURE_SR_OFF.store(resolved.capture_sr_off, Ordering::Release);
     CAPTURE_CH_OFF.store(resolved.capture_ch_off, Ordering::Release);
+    TAP_CH_OFF.store(resolved.tap_ch_off, Ordering::Release);
+    let is_phoenix_2 = mod_label == "discord_media_core.dll";
+    let expected_total = if is_phoenix_2 || resolved.tap_producer_push.is_some() {
+        ResolvedStereo::TOTAL_HOOKS
+    } else {
+        ResolvedStereo::TOTAL_HOOKS - 1
+    };
+    HOOKS_TOTAL_COUNT.store(expected_total as u32, Ordering::Release);
     log_line(&format!(
-        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x}",
-        resolved.capture_sr_off, resolved.capture_ch_off
+        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x} tap_ch=+{:#x}",
+        resolved.capture_sr_off, resolved.capture_ch_off, resolved.tap_ch_off
     ));
 
     let mut installed = Vec::new();
-    let specs: &[(&str, Option<usize>, usize, &AtomicUsize)] = &[
+    let specs: &[(&str, Option<usize>, usize, &AtomicUsize, bool)] = &[
         (
             "opus_encoder_ctl",
             resolved.opus_encoder_ctl,
             detour_opus_encoder_ctl as *const () as usize,
             &ORIG_OPUS_ENCODER_CTL,
+            true,
         ),
         (
             "opus_encode_float",
             resolved.opus_encode_float,
             detour_opus_encode_float as *const () as usize,
             &ORIG_OPUS_ENCODE_FLOAT,
+            true,
         ),
         (
             "opus_encoder_create",
             resolved.opus_encoder_create,
             detour_opus_encoder_create as *const () as usize,
             &ORIG_OPUS_ENCODER_CREATE,
+            true,
         ),
         (
             "OpusEncoder::new",
             resolved.opus_encoder_new,
             detour_opus_encoder_new as *const () as usize,
             &ORIG_OPUS_ENCODER_NEW,
+            true,
         ),
         (
             "Conn::set_codecs",
             resolved.conn_set_codecs,
             detour_conn_set_codecs as *const () as usize,
             &ORIG_CONN_SET_CODECS,
+            true,
         ),
         (
             "VoiceProcessingStage::configure",
             resolved.voice_proc_configure,
             detour_voice_processing_configure as *const () as usize,
             &ORIG_VOICE_PROC_CONFIGURE,
+            true,
         ),
         (
             "AudioProcessing::process_capture",
             resolved.apm_process_capture,
             detour_apm_process_capture as *const () as usize,
             &ORIG_APM_PROCESS_CAPTURE,
+            true,
         ),
         (
             "AudioDeviceManager::open_device",
             resolved.audio_dev_open,
             detour_audio_dev_open as *const () as usize,
             &ORIG_AUDIO_DEV_OPEN,
+            true,
         ),
         (
             "AudioDeviceManager::reopen_device",
             resolved.audio_dev_reopen,
             detour_audio_dev_reopen as *const () as usize,
             &ORIG_AUDIO_DEV_REOPEN,
+            true,
+        ),
+        (
+            "TapProducer::push",
+            resolved.tap_producer_push,
+            detour_tap_producer_push as *const () as usize,
+            &ORIG_TAP_PRODUCER_PUSH,
+            is_phoenix_2,
         ),
     ];
 
-    for (name, rva_opt, detour_addr, orig_slot) in specs {
+    for (name, rva_opt, detour_addr, orig_slot, required) in specs {
         let Some(rva) = *rva_opt else {
-            log_line(&format!("ERROR: failed to resolve {name} in {mod_label}"));
+            if *required {
+                log_line(&format!("ERROR: failed to resolve {name} in {mod_label}"));
+            }
             continue;
         };
         let target = unsafe { base.add(rva) as *mut u8 };
@@ -1216,8 +1432,7 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     let _ = INSTALLED_HOOKS.set(Mutex::new(installed));
 
     log_line(&format!(
-        "Ready: {count}/{} hooks active in {mod_label}. Join or rejoin a voice channel to activate stereo.",
-        specs.len()
+        "Ready: {count}/{expected_total} hooks active in {mod_label}. Join or rejoin a voice channel to activate stereo."
     ));
     0
 }

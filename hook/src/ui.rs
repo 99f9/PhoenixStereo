@@ -2,19 +2,24 @@
 //!
 //! Runs on a dedicated Win32 GUI thread inside `Discord.exe` as a non-activating popup
 //! owned by Discord Phoenix's main window (`GWLP_HWNDPARENT`):
-//!   - Midnight indigo Tokyo Night aesthetic with a 3-stop neon top accent stripe
-//!   - Live L/R stereo meters, fixed 510 kbps Opus readout, built-in dB volume booster
-//!   - Collapses to a compact status pill, or hides completely via `Alt+Shift+S`
-//!   - Clickable credits link (`by 99f9 · github.com/99f9`)
+//!   - Live L/R peak meters, L/R phase correlation meter, real-time encoded kbps readout
+//!   - One-click Windows WASAPI capture format check (warns if Mono / non-48 kHz; opens mmsys.cpl)
+//!   - 3 clean tabs (`Main` | `DSP` | `Codec`):
+//!       * Main : Master switch, 4 named profiles (Clean/Vocal/Music/Boost), dB booster, hotkeys
+//!       * DSP  : Stereo Width, Swap L/R, Balance, Haas widener, 3-Band EQ, HPF, Gate, Compressor, Hard Clip
+//!       * Codec: 7 Opus/APM toggles + Sound Settings & Check Updates tools
+//!   - Global hotkeys: `Alt+Shift+S` (hide/show), `Alt+Shift+T` (stereo), `Alt+Shift+B` (boost), `Alt+Shift+P` (profile)
+//!   - In-app 1-click Auto-Updater screen (`Download & Install`)
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use phoenix_stereo_shared::{
-    updater::{UpdateImportance, UpdateInfo},
-    StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+    updater::{self, UpdateImportance, UpdateInfo},
+    AudioProfile, StereoConfig, GATE_OFF_DB, MAX_EQ_DB, MAX_GAIN_DB, MIN_EQ_DB, MIN_GAIN_DB,
 };
 
+use crate::wasapi::{self, WasapiMicInfo};
 use crate::win32::*;
 
 // ---------------------------------------------------------------------------
@@ -25,18 +30,21 @@ use crate::win32::*;
 pub struct TelemetrySnapshot {
     pub active: bool,
     pub clipping: bool,
+    pub gate_closed: bool,
     pub true_stereo: bool,
     pub capture_ch: u32,
-    pub frame_bytes: u32,
+    pub bitrate_kbps: u32,
     pub toc: u8,
     pub peak_l: f32,
     pub peak_r: f32,
+    pub correlation: f32,
     pub apm_restored: u64,
     pub hooks_active: u32,
     pub hooks_total: u32,
     pub waiting_media: bool,
     pub hook_conflict: bool,
     pub encoder_epoch: u64,
+    pub wasapi: WasapiMicInfo,
 }
 
 static UI_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -82,15 +90,25 @@ pub fn stop_ui_thread() {
 const CLASS_NAME: &str = "PhoenixStereoOverlayWnd";
 const TIMER_SYNC: usize = 1;
 const TIMER_TELEMETRY: usize = 2;
-const HOTKEY_TOGGLE_ID: i32 = 0x5354; // Alt+Shift+S
 
-const PILL_W: i32 = 180;
+const HOTKEY_TOGGLE_UI: i32 = 0x5354; // Alt+Shift+S
+const HOTKEY_TOGGLE_STEREO: i32 = 0x5355; // Alt+Shift+T
+const HOTKEY_TOGGLE_BOOST: i32 = 0x5356; // Alt+Shift+B
+const HOTKEY_CYCLE_PROFILE: i32 = 0x5357; // Alt+Shift+P
+
+const PILL_W: i32 = 186;
 const PILL_H: i32 = 32;
 const PANEL_W: i32 = 320;
-const PANEL_H: i32 = 468;
+const PANEL_H: i32 = 516;
 
 const GAIN_PRESETS: [i16; 5] = [0, 6, 12, 18, 24];
 const GAIN_LABELS: [&str; 5] = ["0 dB", "+6 dB", "+12 dB", "+18 dB", "+24 dB"];
+
+const HAAS_PRESETS: [u8; 5] = [0, 4, 8, 12, 18];
+const HAAS_LABELS: [&str; 5] = ["Off", "4ms", "8ms", "12ms", "18ms"];
+
+const GATE_PRESETS: [i16; 5] = [GATE_OFF_DB, -50, -42, -34, -26];
+const GATE_LABELS: [&str; 5] = ["Off", "-50", "-42", "-34", "-26"];
 
 const TOGGLE_LABELS: [&str; 7] = [
     "CBR (Constant Bitrate)",
@@ -120,8 +138,25 @@ const COL_TRACK_OFF: COLORREF = rgb(0x36, 0x3D, 0x59);
 const COL_WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
 
 // ---------------------------------------------------------------------------
-// Hit-testing & UI state
+// Tabs, Sliders & Hit-testing
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Main = 0,
+    Dsp = 1,
+    Codec = 2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliderKind {
+    Gain,
+    Width,
+    Balance,
+    EqBass,
+    EqMid,
+    EqTreble,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HitZone {
@@ -130,14 +165,33 @@ enum HitZone {
     HeaderDrag,
     BtnMinimize,
     BtnHide,
+    UpdateHeaderPill,
+    WasapiStrip,
+    WasapiRecheck,
+    TabBtn(Tab),
+    // Main tab
     MasterToggle,
+    ProfileBtn(usize),
     GainPreset(usize),
-    GainSlider,
-    Toggle(usize),
+    HardClipToggle,
+    // DSP tab
+    SwapLrToggle,
+    HaasPreset(usize),
+    EqResetBtn,
+    HpfToggle,
+    CompToggle,
+    GatePreset(usize),
+    // Sliders
+    Slider(SliderKind),
+    // Codec tab
+    CodecToggle(usize),
+    OpenSoundBtn,
+    CheckUpdateBtn,
+    // Footer & Update screen
     CreditsLink,
+    UpdateInstallBtn,
     UpdateOpenBtn,
     UpdateDismissBtn,
-    UpdateHeaderPill,
 }
 
 struct Fonts {
@@ -211,7 +265,6 @@ impl Fonts {
     }
 }
 
-/// Persistent off-screen GDI backbuffer reused across repaints (zero per-frame allocations).
 struct BackBuffer {
     dc: HDC,
     bmp: HBITMAP,
@@ -273,11 +326,13 @@ struct UiState {
     owner: HWND,
     dpi: i32,
     cfg: StereoConfig,
+    tab: Tab,
     telemetry: TelemetrySnapshot,
     meter_l: f32,
     meter_r: f32,
     peak_hold_l: f32,
     peak_hold_r: f32,
+    smooth_corr: f32,
     user_hidden: bool,
     shown: bool,
     master_dirty: bool,
@@ -286,7 +341,7 @@ struct UiState {
     hover: HitZone,
     tracking_mouse: bool,
     dragging_window: bool,
-    dragging_slider: bool,
+    dragging_slider: Option<SliderKind>,
     drag_moved: bool,
     drag_start_cursor: POINT,
     drag_start_offset_x: i32,
@@ -294,11 +349,16 @@ struct UiState {
     last_rect: RECT,
     last_active: bool,
     last_clipping: bool,
+    last_gate_closed: bool,
     last_true_stereo: bool,
-    last_frame_bytes: u32,
+    last_bitrate_kbps: u32,
     last_hooks_active: u32,
     last_waiting_media: bool,
     last_encoder_epoch: u64,
+    last_wasapi: WasapiMicInfo,
+    last_upd_msg: String,
+    toast_text: String,
+    toast_until_tick: u64,
     update_info: Option<UpdateInfo>,
     update_screen: bool,
     update_dismissed: bool,
@@ -321,11 +381,13 @@ impl UiState {
             owner: core::ptr::null_mut(),
             dpi,
             cfg,
+            tab: Tab::Main,
             telemetry: snap,
             meter_l: 0.0,
             meter_r: 0.0,
             peak_hold_l: 0.0,
             peak_hold_r: 0.0,
+            smooth_corr: 0.0,
             user_hidden: false,
             shown: false,
             master_dirty: false,
@@ -334,7 +396,7 @@ impl UiState {
             hover: HitZone::None,
             tracking_mouse: false,
             dragging_window: false,
-            dragging_slider: false,
+            dragging_slider: None,
             drag_moved: false,
             drag_start_cursor: POINT::default(),
             drag_start_offset_x: 0,
@@ -342,17 +404,40 @@ impl UiState {
             last_rect: RECT::default(),
             last_active: false,
             last_clipping: false,
+            last_gate_closed: false,
             last_true_stereo: false,
-            last_frame_bytes: 0,
+            last_bitrate_kbps: 0,
             last_hooks_active: snap.hooks_active,
             last_waiting_media: snap.waiting_media,
             last_encoder_epoch: snap.encoder_epoch,
+            last_wasapi: snap.wasapi,
+            last_upd_msg: String::new(),
+            toast_text: String::new(),
+            toast_until_tick: 0,
             update_info,
             update_screen,
             update_dismissed: false,
             update_auto_expanded,
             fonts,
             backbuf: BackBuffer::empty(),
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_text = msg.into();
+        self.toast_until_tick = unsafe { GetTickCount64() } + 1900;
+        unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+    }
+
+    fn active_toast(&self) -> Option<&str> {
+        if self.toast_text.is_empty() {
+            return None;
+        }
+        let now = unsafe { GetTickCount64() };
+        if now < self.toast_until_tick {
+            Some(&self.toast_text)
+        } else {
+            None
         }
     }
 
@@ -393,6 +478,9 @@ impl UiState {
 
     fn commit_config(&mut self) {
         self.slider_dirty = false;
+        if self.cfg.gain_db > 0 {
+            self.cfg.boost_hotkey_db = self.cfg.gain_db;
+        }
         crate::update_config(self.cfg.clone());
     }
 
@@ -410,7 +498,6 @@ impl UiState {
         if in_rect(lx, ly, 286, 9, 310, 33) {
             return HitZone::BtnHide;
         }
-        // When on main screen after dismissing update, clicking the header UPDATE pill re-opens the update screen
         if !self.update_screen && self.update_info.is_some() && in_rect(lx, ly, 156, 11, 248, 30) {
             return HitZone::UpdateHeaderPill;
         }
@@ -418,73 +505,240 @@ impl UiState {
             return HitZone::HeaderDrag;
         }
 
-        // First-screen UPDATE AVAILABLE hit targets
-        if self.update_screen && self.update_info.is_some() {
+        // Update screen hit zones
+        if (self.update_screen || self.is_critical_update()) && self.update_info.is_some() {
             if in_rect(lx, ly, 22, 294, 298, 336) {
-                return HitZone::UpdateOpenBtn;
+                return HitZone::UpdateInstallBtn;
             }
-            if !self.is_critical_update() && in_rect(lx, ly, 22, 346, 298, 382) {
-                return HitZone::UpdateDismissBtn;
+            if self.is_critical_update() {
+                if in_rect(lx, ly, 22, 344, 298, 378) {
+                    return HitZone::UpdateOpenBtn;
+                }
+            } else {
+                if in_rect(lx, ly, 22, 344, 156, 378) {
+                    return HitZone::UpdateOpenBtn;
+                }
+                if in_rect(lx, ly, 164, 344, 298, 378) {
+                    return HitZone::UpdateDismissBtn;
+                }
             }
-            if in_rect(lx, ly, 64, 430, 256, 448) {
+            if in_rect(lx, ly, 64, 476, 256, 494) {
                 return HitZone::CreditsLink;
             }
             return HitZone::None;
         }
 
-        if in_rect(lx, ly, 12, 116, 308, 154) {
-            return HitZone::MasterToggle;
+        // WASAPI mic status strip inside Live Signal Card (y = 110..129)
+        if in_rect(lx, ly, 278, 110, 304, 129) {
+            return HitZone::WasapiRecheck;
+        }
+        if in_rect(lx, ly, 18, 110, 276, 129) {
+            return HitZone::WasapiStrip;
         }
 
-        // 5 Volume boost preset pills (x=20..300, y=192..214)
-        let btn_w = 52;
-        let btn_gap = 5;
-        for i in 0..GAIN_PRESETS.len() {
-            let bx = 20 + (i as i32) * (btn_w + btn_gap);
-            if in_rect(lx, ly, bx, 192, bx + btn_w, 214) {
-                return HitZone::GainPreset(i);
+        // 3-Tab bar (y = 138..164)
+        if in_rect(lx, ly, 12, 138, 108, 164) {
+            return HitZone::TabBtn(Tab::Main);
+        }
+        if in_rect(lx, ly, 112, 138, 208, 164) {
+            return HitZone::TabBtn(Tab::Dsp);
+        }
+        if in_rect(lx, ly, 212, 138, 308, 164) {
+            return HitZone::TabBtn(Tab::Codec);
+        }
+
+        match self.tab {
+            Tab::Main => {
+                // Master Stereo card (y = 170..208)
+                if in_rect(lx, ly, 12, 170, 308, 208) {
+                    return HitZone::MasterToggle;
+                }
+                // 4 Profile pills (y = 236..258)
+                let pw = 66;
+                let pgap = 5;
+                for i in 0..AudioProfile::ALL.len() {
+                    let bx = 20 + (i as i32) * (pw + pgap);
+                    if in_rect(lx, ly, bx, 236, bx + pw, 258) {
+                        return HitZone::ProfileBtn(i);
+                    }
+                }
+                // Volume Booster card (y = 270..364)
+                if in_rect(lx, ly, 126, 276, 184, 294) {
+                    return HitZone::HardClipToggle;
+                }
+                let btn_w = 52;
+                let btn_gap = 5;
+                for i in 0..GAIN_PRESETS.len() {
+                    let bx = 20 + (i as i32) * (btn_w + btn_gap);
+                    if in_rect(lx, ly, bx, 302, bx + btn_w, 324) {
+                        return HitZone::GainPreset(i);
+                    }
+                }
+                if in_rect(lx, ly, 16, 330, 304, 358) {
+                    return HitZone::Slider(SliderKind::Gain);
+                }
+            }
+            Tab::Dsp => {
+                // Spatial Card (y = 170..268)
+                if in_rect(lx, ly, 234, 175, 300, 193) {
+                    return HitZone::SwapLrToggle;
+                }
+                if in_rect(lx, ly, 76, 196, 258, 214) {
+                    return HitZone::Slider(SliderKind::Width);
+                }
+                if in_rect(lx, ly, 76, 216, 258, 234) {
+                    return HitZone::Slider(SliderKind::Balance);
+                }
+                let hw = 44;
+                let hgap = 4;
+                for i in 0..HAAS_PRESETS.len() {
+                    let bx = 66 + (i as i32) * (hw + hgap);
+                    if in_rect(lx, ly, bx, 240, bx + hw, 260) {
+                        return HitZone::HaasPreset(i);
+                    }
+                }
+
+                // 3-Band EQ Card (y = 274..372)
+                if in_rect(lx, ly, 252, 279, 300, 297) {
+                    return HitZone::EqResetBtn;
+                }
+                if in_rect(lx, ly, 76, 301, 258, 321) {
+                    return HitZone::Slider(SliderKind::EqBass);
+                }
+                if in_rect(lx, ly, 76, 323, 258, 343) {
+                    return HitZone::Slider(SliderKind::EqMid);
+                }
+                if in_rect(lx, ly, 76, 345, 258, 365) {
+                    return HitZone::Slider(SliderKind::EqTreble);
+                }
+
+                // Dynamics Card (y = 378..468)
+                if in_rect(lx, ly, 20, 404, 110, 426) {
+                    return HitZone::HpfToggle;
+                }
+                if in_rect(lx, ly, 115, 404, 205, 426) {
+                    return HitZone::CompToggle;
+                }
+                if in_rect(lx, ly, 210, 404, 300, 426) {
+                    return HitZone::HardClipToggle;
+                }
+                let gw = 44;
+                let ggap = 4;
+                for i in 0..GATE_PRESETS.len() {
+                    let bx = 66 + (i as i32) * (gw + ggap);
+                    if in_rect(lx, ly, bx, 438, bx + gw, 458) {
+                        return HitZone::GatePreset(i);
+                    }
+                }
+            }
+            Tab::Codec => {
+                for i in 0..TOGGLE_LABELS.len() {
+                    let ry = 174 + (i as i32) * 24;
+                    if in_rect(lx, ly, 12, ry, 308, ry + 24) {
+                        return HitZone::CodecToggle(i);
+                    }
+                }
+                if in_rect(lx, ly, 20, 382, 156, 408) {
+                    return HitZone::OpenSoundBtn;
+                }
+                if in_rect(lx, ly, 164, 382, 300, 408) {
+                    return HitZone::WasapiRecheck;
+                }
+                if in_rect(lx, ly, 20, 416, 300, 442) {
+                    return HitZone::CheckUpdateBtn;
+                }
             }
         }
 
-        // Volume boost slider
-        if in_rect(lx, ly, 16, 218, 304, 242) {
-            return HitZone::GainSlider;
-        }
-
-        // 7 Opus & DSP toggle rows
-        for i in 0..TOGGLE_LABELS.len() {
-            let ry = 254 + (i as i32) * 24;
-            if in_rect(lx, ly, 12, ry, 308, ry + 24) {
-                return HitZone::Toggle(i);
-            }
-        }
-
-        // Clickable GitHub credits link
-        if in_rect(lx, ly, 64, 430, 256, 448) {
+        if in_rect(lx, ly, 64, 476, 256, 494) {
             return HitZone::CreditsLink;
         }
-
         HitZone::None
     }
 
-    fn set_gain_from_logical_x(&mut self, lx: i32, persist: bool) {
-        let track_l = 24;
-        let track_r = 296;
-        let clamped = lx.clamp(track_l, track_r);
-        let frac = (clamped - track_l) as f32 / (track_r - track_l) as f32;
-        let raw = (MIN_GAIN_DB as f32) + frac * ((MAX_GAIN_DB - MIN_GAIN_DB) as f32);
-        let db = (raw.round() as i16).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-        if self.cfg.gain_db != db {
-            self.cfg.gain_db = db;
+    fn set_slider_from_logical_x(&mut self, kind: SliderKind, lx: i32, persist: bool) {
+        let changed = match kind {
+            SliderKind::Gain => {
+                let (l, r) = (24, 296);
+                let f = (lx.clamp(l, r) - l) as f32 / (r - l) as f32;
+                let db = ((MIN_GAIN_DB as f32) + f * ((MAX_GAIN_DB - MIN_GAIN_DB) as f32))
+                    .round() as i16;
+                let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                if self.cfg.gain_db != db {
+                    self.cfg.gain_db = db;
+                    true
+                } else {
+                    false
+                }
+            }
+            SliderKind::Width => {
+                let (l, r) = (82, 252);
+                let f = (lx.clamp(l, r) - l) as f32 / (r - l) as f32;
+                let w = ((f * 200.0 / 5.0).round() as u16 * 5).min(200);
+                if self.cfg.stereo_width != w {
+                    self.cfg.stereo_width = w;
+                    true
+                } else {
+                    false
+                }
+            }
+            SliderKind::Balance => {
+                let (l, r) = (82, 252);
+                let f = (lx.clamp(l, r) - l) as f32 / (r - l) as f32;
+                let mut b = ((-100.0 + f * 200.0) / 5.0).round() as i16 * 5;
+                if b.abs() <= 5 {
+                    b = 0;
+                }
+                let b = b.clamp(-100, 100);
+                if self.cfg.balance != b {
+                    self.cfg.balance = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            SliderKind::EqBass | SliderKind::EqMid | SliderKind::EqTreble => {
+                let (l, r) = (82, 252);
+                let f = (lx.clamp(l, r) - l) as f32 / (r - l) as f32;
+                let db = ((MIN_EQ_DB as f32) + f * ((MAX_EQ_DB - MIN_EQ_DB) as f32))
+                    .round() as i8;
+                let db = db.clamp(MIN_EQ_DB, MAX_EQ_DB);
+                let slot = match kind {
+                    SliderKind::EqBass => &mut self.cfg.eq_bass_db,
+                    SliderKind::EqMid => &mut self.cfg.eq_mid_db,
+                    _ => &mut self.cfg.eq_treble_db,
+                };
+                if *slot != db {
+                    *slot = db;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if changed {
             if persist {
                 self.commit_config();
             } else {
-                // Live lock-free preview while dragging: zero disk writes, zero log spam.
                 self.slider_dirty = true;
-                crate::apply_gain_live(db);
+                crate::apply_dsp_live(&self.cfg);
             }
             unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
         }
+    }
+
+    fn reset_slider(&mut self, kind: SliderKind) {
+        match kind {
+            SliderKind::Gain => self.cfg.gain_db = 0,
+            SliderKind::Width => self.cfg.stereo_width = 100,
+            SliderKind::Balance => self.cfg.balance = 0,
+            SliderKind::EqBass => self.cfg.eq_bass_db = 0,
+            SliderKind::EqMid => self.cfg.eq_mid_db = 0,
+            SliderKind::EqTreble => self.cfg.eq_treble_db = 0,
+        }
+        self.commit_config();
+        unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
     }
 
     fn adjust_gain_by(&mut self, delta: i16) {
@@ -503,7 +757,7 @@ impl UiState {
                 SetTimer(
                     self.hwnd,
                     TIMER_TELEMETRY,
-                    if fast { 50 } else { 500 },
+                    if fast { 50 } else { 400 },
                     core::ptr::null(),
                 );
             }
@@ -533,7 +787,6 @@ impl UiState {
             return;
         }
 
-        // Per-monitor DPI tracking: rebuild fonts cleanly if Discord moves across DPI monitors.
         let owner_dpi = unsafe { get_window_dpi(self.owner) };
         let mut dpi_changed = false;
         if owner_dpi != self.dpi {
@@ -620,7 +873,6 @@ impl UiState {
     }
 
     unsafe fn update_telemetry(&mut self) {
-        // Pick up async GitHub update result as soon as it arrives without mutating saved ui_minimized.
         if self.update_info.is_none() {
             if let Some(info) = crate::available_update() {
                 let is_crit = info.importance == UpdateImportance::Critical;
@@ -650,7 +902,6 @@ impl UiState {
         let snap = crate::read_telemetry();
         self.telemetry = snap;
 
-        // Auto-clear "Rejoin voice channel to apply" banner once a new OpusEncoder is created.
         if snap.encoder_epoch != self.last_encoder_epoch {
             self.last_encoder_epoch = snap.encoder_epoch;
             if self.master_dirty {
@@ -690,28 +941,51 @@ impl UiState {
         } else {
             (self.peak_hold_r - 0.012).max(0.0)
         };
+        let next_corr = if snap.active {
+            self.smooth_corr * 0.7 + snap.correlation * 0.3
+        } else {
+            self.smooth_corr * 0.8
+        };
+
+        let (_, _, _, upd_msg) = crate::update_status_snapshot();
+        let upd_changed = upd_msg != self.last_upd_msg;
+
+        let toast_expired = !self.toast_text.is_empty()
+            && unsafe { GetTickCount64() } >= self.toast_until_tick;
+        if toast_expired {
+            self.toast_text.clear();
+        }
 
         let meter_changed = (next_l - self.meter_l).abs() > 0.008
             || (next_r - self.meter_r).abs() > 0.008
             || (next_hl - self.peak_hold_l).abs() > 0.008
-            || (next_hr - self.peak_hold_r).abs() > 0.008;
+            || (next_hr - self.peak_hold_r).abs() > 0.008
+            || (next_corr - self.smooth_corr).abs() > 0.015;
         let state_changed = snap.active != self.last_active
             || snap.clipping != self.last_clipping
+            || snap.gate_closed != self.last_gate_closed
             || snap.true_stereo != self.last_true_stereo
-            || snap.frame_bytes != self.last_frame_bytes
+            || snap.bitrate_kbps != self.last_bitrate_kbps
             || snap.hooks_active != self.last_hooks_active
-            || snap.waiting_media != self.last_waiting_media;
+            || snap.waiting_media != self.last_waiting_media
+            || snap.wasapi != self.last_wasapi
+            || upd_changed
+            || toast_expired;
 
         self.meter_l = if next_l < 0.004 { 0.0 } else { next_l };
         self.meter_r = if next_r < 0.004 { 0.0 } else { next_r };
         self.peak_hold_l = if next_hl < 0.004 { 0.0 } else { next_hl };
         self.peak_hold_r = if next_hr < 0.004 { 0.0 } else { next_hr };
+        self.smooth_corr = if next_corr.abs() < 0.005 { 0.0 } else { next_corr };
         self.last_active = snap.active;
         self.last_clipping = snap.clipping;
+        self.last_gate_closed = snap.gate_closed;
         self.last_true_stereo = snap.true_stereo;
-        self.last_frame_bytes = snap.frame_bytes;
+        self.last_bitrate_kbps = snap.bitrate_kbps;
         self.last_hooks_active = snap.hooks_active;
         self.last_waiting_media = snap.waiting_media;
+        self.last_wasapi = snap.wasapi;
+        self.last_upd_msg = upd_msg;
 
         let need_fast = snap.active
             || self.meter_l > 0.0
@@ -722,6 +996,56 @@ impl UiState {
 
         if meter_changed || state_changed {
             unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+        }
+    }
+
+    unsafe fn handle_hotkey(&mut self, id: i32) {
+        match id {
+            HOTKEY_TOGGLE_UI => {
+                self.user_hidden = !self.user_hidden;
+                unsafe { self.sync_with_owner(true) };
+            }
+            HOTKEY_TOGGLE_STEREO => {
+                if self.is_critical_update() {
+                    return;
+                }
+                self.cfg.enabled = !self.cfg.enabled;
+                self.master_dirty = true;
+                self.commit_config();
+                self.show_toast(if self.cfg.enabled {
+                    "Hotkey: Stereo ON"
+                } else {
+                    "Hotkey: Stereo OFF"
+                });
+            }
+            HOTKEY_TOGGLE_BOOST => {
+                if self.is_critical_update() {
+                    return;
+                }
+                if self.cfg.gain_db > 0 {
+                    self.cfg.boost_hotkey_db = self.cfg.gain_db;
+                    self.cfg.gain_db = 0;
+                    self.commit_config();
+                    self.show_toast("Hotkey: Boost OFF (0 dB)");
+                } else {
+                    let target = self.cfg.boost_hotkey_db.clamp(3, MAX_GAIN_DB);
+                    self.cfg.gain_db = target;
+                    self.commit_config();
+                    self.show_toast(format!("Hotkey: Boost ON (+{target} dB)"));
+                }
+            }
+            HOTKEY_CYCLE_PROFILE => {
+                if self.is_critical_update() {
+                    return;
+                }
+                let next = AudioProfile::detect(&self.cfg)
+                    .map(|p| p.next())
+                    .unwrap_or(AudioProfile::Vocal);
+                next.apply_to(&mut self.cfg);
+                self.commit_config();
+                self.show_toast(format!("Hotkey: Profile -> {}", next.label()));
+            }
+            _ => {}
         }
     }
 
@@ -751,11 +1075,33 @@ impl UiState {
                     self.shown = false;
                 }
             }
+            HitZone::TabBtn(t) => {
+                if self.tab != t {
+                    self.tab = t;
+                    self.hover = HitZone::None;
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::WasapiStrip | HitZone::OpenSoundBtn => {
+                open_sound_recording_settings();
+                self.show_toast("Opened Windows Sound -> Recording");
+            }
+            HitZone::WasapiRecheck => {
+                wasapi::trigger_probe_async();
+                self.show_toast("Rechecking Windows capture device...");
+            }
             HitZone::MasterToggle => {
                 self.cfg.enabled = !self.cfg.enabled;
                 self.master_dirty = true;
                 self.commit_config();
                 unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::ProfileBtn(idx) => {
+                if let Some(&prof) = AudioProfile::ALL.get(idx) {
+                    prof.apply_to(&mut self.cfg);
+                    self.commit_config();
+                    self.show_toast(format!("Profile: {}", prof.label()));
+                }
             }
             HitZone::GainPreset(idx) => {
                 if let Some(&db) = GAIN_PRESETS.get(idx) {
@@ -764,7 +1110,48 @@ impl UiState {
                     unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
                 }
             }
-            HitZone::Toggle(idx) => {
+            HitZone::HardClipToggle => {
+                self.cfg.hard_clip = !self.cfg.hard_clip;
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::SwapLrToggle => {
+                self.cfg.swap_lr = !self.cfg.swap_lr;
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::HaasPreset(idx) => {
+                if let Some(&ms) = HAAS_PRESETS.get(idx) {
+                    self.cfg.haas_ms = ms;
+                    self.commit_config();
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::EqResetBtn => {
+                self.cfg.eq_bass_db = 0;
+                self.cfg.eq_mid_db = 0;
+                self.cfg.eq_treble_db = 0;
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::HpfToggle => {
+                self.cfg.hpf_enabled = !self.cfg.hpf_enabled;
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::CompToggle => {
+                self.cfg.compressor = !self.cfg.compressor;
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::GatePreset(idx) => {
+                if let Some(&db) = GATE_PRESETS.get(idx) {
+                    self.cfg.gate_db = db;
+                    self.commit_config();
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::CodecToggle(idx) => {
                 match idx {
                     0 => self.cfg.cbr = !self.cfg.cbr,
                     1 => self.cfg.force_celt = !self.cfg.force_celt,
@@ -785,6 +1172,14 @@ impl UiState {
                     _ => return,
                 }
                 self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::CheckUpdateBtn => {
+                crate::trigger_update_check_async();
+                self.show_toast("Checking GitHub for updates...");
+            }
+            HitZone::UpdateInstallBtn => {
+                crate::trigger_one_click_update();
                 unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
             }
             HitZone::UpdateOpenBtn => {
@@ -846,7 +1241,9 @@ impl UiState {
             (COL_ROSE, "CONFLICT")
         } else if self.telemetry.waiting_media {
             (COL_PURPLE, "WAITING")
-        } else if self.telemetry.hooks_active > 0 && self.telemetry.hooks_active < self.telemetry.hooks_total {
+        } else if self.telemetry.hooks_active > 0
+            && self.telemetry.hooks_active < self.telemetry.hooks_total
+        {
             (COL_GOLD, "PARTIAL")
         } else if !self.cfg.enabled {
             (COL_MUTED, "DISABLED")
@@ -867,7 +1264,6 @@ impl UiState {
 
         unsafe {
             fill_rect(dc, 0, 0, w, h, if hovered { COL_HOVER } else { COL_SURFACE });
-            // Neon Tokyo accent bar across top of pill
             fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
             fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
             fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
@@ -886,12 +1282,16 @@ impl UiState {
         let dot_y = (h - dot_d) / 2;
         unsafe { fill_circle(dc, dot_x, dot_y, dot_d, dot_col) };
 
-        let label = if let Some(ref info) = self.update_info.as_ref().filter(|_| !self.update_dismissed) {
+        let label = if let Some(ref info) =
+            self.update_info.as_ref().filter(|_| !self.update_dismissed)
+        {
             format!("UPDATE · {}", info.latest_version)
         } else if !self.cfg.enabled {
             "STEREO · OFF".to_string()
         } else if self.cfg.gain_db != 0 {
             format!("STEREO · {:+}dB", self.cfg.gain_db)
+        } else if self.telemetry.active && self.telemetry.bitrate_kbps > 0 {
+            format!("STEREO · {}k", self.telemetry.bitrate_kbps)
         } else {
             "STEREO · 510k".to_string()
         };
@@ -901,7 +1301,7 @@ impl UiState {
                 &label,
                 self.s(24),
                 0,
-                self.s(130),
+                self.s(134),
                 h,
                 self.fonts.bold,
                 if has_update {
@@ -915,8 +1315,7 @@ impl UiState {
             );
         }
 
-        // Mini L/R live bars (Sky L + Purple R)
-        let mx = self.s(132);
+        let mx = self.s(136);
         let mw = self.s(24);
         let mh = self.s(4).max(3);
         let y_l = h / 2 - mh - 1;
@@ -927,7 +1326,7 @@ impl UiState {
             draw_text(
                 dc,
                 "▴",
-                self.s(158),
+                self.s(164),
                 0,
                 w - self.s(4),
                 h,
@@ -944,8 +1343,8 @@ impl UiState {
         };
         let is_critical = info.importance == UpdateImportance::Critical;
         let accent = if is_critical { COL_ROSE } else { COL_SKY };
+        let (_, downloading, staged, status_msg) = crate::update_status_snapshot();
 
-        // Frame & Tokyo Night header
         unsafe {
             fill_rect(dc, 0, 0, w, h, COL_BG);
             fill_rect(dc, 0, 0, w, self.s(40), COL_SURFACE);
@@ -957,7 +1356,14 @@ impl UiState {
                 fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
             }
             fill_rect(dc, 0, self.s(39), w, self.s(40), COL_BORDER);
-            stroke_rect(dc, 0, 0, w - 1, h - 1, if is_critical { COL_ROSE } else { COL_BORDER });
+            stroke_rect(
+                dc,
+                0,
+                0,
+                w - 1,
+                h - 1,
+                if is_critical { COL_ROSE } else { COL_BORDER },
+            );
 
             fill_circle(dc, self.s(14), self.s(17), self.s(7), accent);
             draw_text(
@@ -995,16 +1401,62 @@ impl UiState {
             );
 
             if !is_critical {
-                let min_bg = if self.hover == HitZone::BtnMinimize { COL_HOVER } else { COL_SURFACE };
-                fill_round_rect(dc, self.s(258), self.s(9), self.s(282), self.s(33), self.s(6), min_bg, min_bg);
-                draw_text(dc, "─", self.s(258), self.s(9), self.s(282), self.s(33), self.fonts.bold, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let min_bg = if self.hover == HitZone::BtnMinimize {
+                    COL_HOVER
+                } else {
+                    COL_SURFACE
+                };
+                fill_round_rect(
+                    dc,
+                    self.s(258),
+                    self.s(9),
+                    self.s(282),
+                    self.s(33),
+                    self.s(6),
+                    min_bg,
+                    min_bg,
+                );
+                draw_text(
+                    dc,
+                    "─",
+                    self.s(258),
+                    self.s(9),
+                    self.s(282),
+                    self.s(33),
+                    self.fonts.bold,
+                    COL_BRIGHT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
             }
-            let hide_bg = if self.hover == HitZone::BtnHide { COL_ROSE } else { COL_SURFACE };
-            fill_round_rect(dc, self.s(286), self.s(9), self.s(310), self.s(33), self.s(6), hide_bg, hide_bg);
-            draw_text(dc, "×", self.s(286), self.s(8), self.s(310), self.s(33), self.fonts.title, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let hide_bg = if self.hover == HitZone::BtnHide {
+                COL_ROSE
+            } else {
+                COL_SURFACE
+            };
+            fill_round_rect(
+                dc,
+                self.s(286),
+                self.s(9),
+                self.s(310),
+                self.s(33),
+                self.s(6),
+                hide_bg,
+                hide_bg,
+            );
+            draw_text(
+                dc,
+                "×",
+                self.s(286),
+                self.s(8),
+                self.s(310),
+                self.s(33),
+                self.fonts.title,
+                COL_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
-        // --- Hero Update Badge & Title (y = 50..136) ---
+        // Hero badge & title
         unsafe {
             fill_round_rect(
                 dc,
@@ -1027,10 +1479,13 @@ impl UiState {
                 accent,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-
             draw_text(
                 dc,
-                if is_critical { "CRITICAL UPDATE" } else { "UPDATE AVAILABLE" },
+                if is_critical {
+                    "CRITICAL UPDATE"
+                } else {
+                    "UPDATE AVAILABLE"
+                },
                 self.s(16),
                 self.s(98),
                 self.s(304),
@@ -1052,7 +1507,7 @@ impl UiState {
             );
         }
 
-        // --- Version Comparison Card: Old vs New (y = 144..224) ---
+        // Version comparison card
         unsafe {
             fill_round_rect(
                 dc,
@@ -1064,8 +1519,6 @@ impl UiState {
                 COL_SURFACE,
                 COL_BORDER,
             );
-
-            // Old (current) version box
             fill_round_rect(
                 dc,
                 self.s(34),
@@ -1098,8 +1551,6 @@ impl UiState {
                 COL_TEXT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-
-            // Center arrow
             draw_text(
                 dc,
                 "→",
@@ -1112,7 +1563,6 @@ impl UiState {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
-            // New (latest) version box
             let latest_col = if is_critical { COL_ROSE } else { COL_LIME };
             fill_round_rect(
                 dc,
@@ -1148,7 +1598,7 @@ impl UiState {
             );
         }
 
-        // --- Short Release Message Card from GitHub `[...]` tag (y = 232..284) ---
+        // Release message card
         unsafe {
             if let Some(ref msg) = info.message {
                 fill_round_rect(
@@ -1171,7 +1621,11 @@ impl UiState {
                 );
                 draw_text(
                     dc,
-                    if is_critical { "REQUIRED NOTICE" } else { "WHAT'S NEW" },
+                    if is_critical {
+                        "REQUIRED NOTICE"
+                    } else {
+                        "WHAT'S NEW"
+                    },
                     self.s(34),
                     self.s(236),
                     self.s(290),
@@ -1220,14 +1674,25 @@ impl UiState {
             }
         }
 
-        // --- Primary CTA Button: Open Release on GitHub (y = 294..336) ---
-        let open_hov = self.hover == HitZone::UpdateOpenBtn;
-        let open_bg = if is_critical {
-            if open_hov { COL_PURPLE } else { COL_ROSE }
-        } else if open_hov {
+        // Primary CTA: 1-Click Download & Install (y = 294..336)
+        let inst_hov = self.hover == HitZone::UpdateInstallBtn;
+        let inst_bg = if downloading {
+            COL_GOLD
+        } else if staged {
+            if inst_hov { COL_SKY } else { COL_LIME }
+        } else if is_critical {
+            if inst_hov { COL_PURPLE } else { COL_ROSE }
+        } else if inst_hov {
             COL_PURPLE
         } else {
             COL_SKY
+        };
+        let inst_lbl = if downloading {
+            "Downloading & Installing...".to_string()
+        } else if staged {
+            format!("Apply {} & Restart Watcher", info.latest_version)
+        } else {
+            format!("1-Click Download & Install {}", info.latest_version)
         };
         unsafe {
             fill_round_rect(
@@ -1237,117 +1702,128 @@ impl UiState {
                 self.s(298),
                 self.s(336),
                 self.s(8),
-                open_bg,
-                open_bg,
+                inst_bg,
+                inst_bg,
             );
             draw_text(
                 dc,
-                "Open Release on GitHub  ↗",
+                &inst_lbl,
                 self.s(22),
                 self.s(294),
                 self.s(298),
                 self.s(336),
-                self.fonts.title,
+                self.fonts.bold,
                 COL_BG,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 
-        // --- Secondary Area: Continue button (Recommended) OR Mandatory lock notice (Critical) (y = 346..382) ---
+        // Secondary row: Release Page | Continue (y = 344..378)
         unsafe {
+            let open_hov = self.hover == HitZone::UpdateOpenBtn;
             if is_critical {
                 fill_round_rect(
                     dc,
                     self.s(22),
-                    self.s(346),
+                    self.s(344),
                     self.s(298),
-                    self.s(382),
+                    self.s(378),
                     self.s(8),
-                    COL_INSET,
-                    COL_BORDER,
+                    if open_hov { COL_HOVER } else { COL_SURFACE },
+                    if open_hov { COL_SKY } else { COL_BORDER },
                 );
                 draw_text(
                     dc,
-                    "Update required to continue using Phoenix Stereo",
-                    self.s(26),
-                    self.s(346),
-                    self.s(294),
-                    self.s(382),
-                    self.fonts.small,
-                    COL_GOLD,
+                    "Open Release on GitHub  ↗",
+                    self.s(22),
+                    self.s(344),
+                    self.s(298),
+                    self.s(378),
+                    self.fonts.bold,
+                    COL_BRIGHT,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             } else {
-                let dis_hov = self.hover == HitZone::UpdateDismissBtn;
                 fill_round_rect(
                     dc,
                     self.s(22),
-                    self.s(346),
+                    self.s(344),
+                    self.s(156),
+                    self.s(378),
+                    self.s(8),
+                    if open_hov { COL_HOVER } else { COL_SURFACE },
+                    if open_hov { COL_SKY } else { COL_BORDER },
+                );
+                draw_text(
+                    dc,
+                    "Release Page ↗",
+                    self.s(22),
+                    self.s(344),
+                    self.s(156),
+                    self.s(378),
+                    self.fonts.bold,
+                    COL_TEXT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let dis_hov = self.hover == HitZone::UpdateDismissBtn;
+                fill_round_rect(
+                    dc,
+                    self.s(164),
+                    self.s(344),
                     self.s(298),
-                    self.s(382),
+                    self.s(378),
                     self.s(8),
                     if dis_hov { COL_HOVER } else { COL_SURFACE },
                     if dis_hov { COL_SKY } else { COL_BORDER },
                 );
                 draw_text(
                     dc,
-                    "Continue to Phoenix Stereo",
-                    self.s(22),
-                    self.s(346),
+                    "Later",
+                    self.s(164),
+                    self.s(344),
                     self.s(298),
-                    self.s(382),
+                    self.s(378),
                     self.fonts.bold,
                     COL_BRIGHT,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
 
+            // Live installer status line
+            let note = if !status_msg.is_empty() {
+                status_msg.as_str()
+            } else if is_critical {
+                "Update required to continue using Phoenix Stereo"
+            } else {
+                "Preserves your phoenix_stereo.ini settings automatically"
+            };
             draw_text(
                 dc,
-                "Run update.bat or download the release zip to update",
+                note,
                 self.s(16),
-                self.s(390),
+                self.s(392),
                 self.s(304),
-                self.s(408),
+                self.s(426),
                 self.fonts.small,
-                COL_SUBTLE,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                if staged {
+                    COL_LIME
+                } else if is_critical {
+                    COL_GOLD
+                } else {
+                    COL_MUTED
+                },
+                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
             );
         }
 
-        // --- Clickable Credits & Hint Footer (y = 430..464) ---
-        let link_hovered = self.hover == HitZone::CreditsLink;
-        unsafe {
-            draw_text(
-                dc,
-                "by 99f9 · github.com/99f9",
-                self.s(12),
-                self.s(430),
-                self.s(308),
-                self.s(448),
-                if link_hovered { self.fonts.bold_underline } else { self.fonts.bold },
-                if link_hovered { COL_ROSE } else { COL_PURPLE },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            draw_text(
-                dc,
-                "510k Stereo · Alt+Shift+S hide/show · Drag header",
-                self.s(12),
-                self.s(447),
-                self.s(308),
-                self.s(463),
-                self.fonts.small,
-                COL_SUBTLE,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
+        unsafe { self.paint_footer(dc) };
     }
 
     unsafe fn paint_panel(&self, dc: HDC, w: i32, h: i32) {
         unsafe {
             fill_rect(dc, 0, 0, w, h, COL_BG);
             fill_rect(dc, 0, 0, w, self.s(40), COL_SURFACE);
-            // 3-stop Tokyo neon accent stripe
             fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
             fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
             fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
@@ -1357,7 +1833,7 @@ impl UiState {
 
         let (dot_col, badge_txt) = self.status_info();
 
-        // Header
+        // Header (y = 0..40)
         unsafe {
             fill_circle(dc, self.s(14), self.s(17), self.s(7), dot_col);
             draw_text(
@@ -1381,7 +1857,11 @@ impl UiState {
             } else {
                 (dot_col, COL_INSET, badge_txt.to_string())
             };
-            let pill_border = if self.update_info.is_some() { COL_ROSE } else { dot_col };
+            let pill_border = if self.update_info.is_some() {
+                COL_ROSE
+            } else {
+                dot_col
+            };
             fill_round_rect(
                 dc,
                 self.s(156),
@@ -1404,19 +1884,73 @@ impl UiState {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
-            let min_bg = if self.hover == HitZone::BtnMinimize { COL_HOVER } else { COL_SURFACE };
-            let hide_bg = if self.hover == HitZone::BtnHide { COL_ROSE } else { COL_SURFACE };
-            fill_round_rect(dc, self.s(258), self.s(9), self.s(282), self.s(33), self.s(6), min_bg, min_bg);
-            draw_text(dc, "─", self.s(258), self.s(9), self.s(282), self.s(33), self.fonts.bold, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            fill_round_rect(dc, self.s(286), self.s(9), self.s(310), self.s(33), self.s(6), hide_bg, hide_bg);
-            draw_text(dc, "×", self.s(286), self.s(8), self.s(310), self.s(33), self.fonts.title, COL_BRIGHT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let min_bg = if self.hover == HitZone::BtnMinimize {
+                COL_HOVER
+            } else {
+                COL_SURFACE
+            };
+            let hide_bg = if self.hover == HitZone::BtnHide {
+                COL_ROSE
+            } else {
+                COL_SURFACE
+            };
+            fill_round_rect(
+                dc,
+                self.s(258),
+                self.s(9),
+                self.s(282),
+                self.s(33),
+                self.s(6),
+                min_bg,
+                min_bg,
+            );
+            draw_text(
+                dc,
+                "─",
+                self.s(258),
+                self.s(9),
+                self.s(282),
+                self.s(33),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            fill_round_rect(
+                dc,
+                self.s(286),
+                self.s(9),
+                self.s(310),
+                self.s(33),
+                self.s(6),
+                hide_bg,
+                hide_bg,
+            );
+            draw_text(
+                dc,
+                "×",
+                self.s(286),
+                self.s(8),
+                self.s(310),
+                self.s(33),
+                self.fonts.title,
+                COL_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
-        // --- Live Signal Card (y = 48..110) ---
-        let codec_line = if self.telemetry.hook_conflict {
-            "Leetcord already hooked audio (close one)".to_string()
+        // --- Live Signal Card (y = 46..132) ---
+        let (codec_line, codec_col) = if let Some(toast) = self.active_toast() {
+            (toast.to_string(), COL_SKY)
+        } else if self.telemetry.hook_conflict {
+            (
+                "Leetcord already hooked audio (close one)".to_string(),
+                COL_ROSE,
+            )
         } else if self.telemetry.waiting_media {
-            "Waiting for Discord voice engine to load...".to_string()
+            (
+                "Waiting for Discord voice engine to load...".to_string(),
+                COL_MUTED,
+            )
         } else if self.telemetry.active {
             let toc_st = (self.telemetry.toc & 0x04) != 0;
             let mode = if self.cfg.force_celt { "CELT" } else { "AUTO" };
@@ -1428,50 +1962,426 @@ impl UiState {
             } else {
                 1
             };
-            let guard_tag = if self.telemetry.apm_restored > 0 { " · APM+" } else { "" };
-            format!(
-                "48 kHz · {ch}ch{} · 510k · {mode} {bw} · {}B{guard_tag}",
-                if toc_st { " ST" } else { " MO" },
-                self.telemetry.frame_bytes
+            let kbps = self.telemetry.bitrate_kbps;
+            let guard_tag = if self.telemetry.apm_restored > 0 {
+                " · APM+"
+            } else {
+                ""
+            };
+            (
+                format!(
+                    "{kbps} kbps · 48k · {ch}ch{} · {mode} {bw}{guard_tag}",
+                    if toc_st { " ST" } else { " MO" },
+                ),
+                COL_BRIGHT,
             )
         } else if self.telemetry.hooks_active > 0 {
-            format!(
-                "{}/{} hooks armed · Join a voice channel",
-                self.telemetry.hooks_active, self.telemetry.hooks_total
+            (
+                format!(
+                    "{}/{} hooks armed · Join a voice channel",
+                    self.telemetry.hooks_active, self.telemetry.hooks_total
+                ),
+                COL_MUTED,
             )
         } else {
-            "Join a voice channel for live stereo meters".to_string()
+            (
+                "Join a voice channel for live stereo meters".to_string(),
+                COL_MUTED,
+            )
         };
-        unsafe {
-            fill_round_rect(dc, self.s(12), self.s(48), self.s(308), self.s(110), self.s(8), COL_SURFACE, COL_BORDER);
-            draw_text(dc, &codec_line, self.s(20), self.s(53), self.s(300), self.s(70), self.fonts.small, if self.telemetry.hook_conflict { COL_ROSE } else if self.telemetry.active { COL_BRIGHT } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            draw_text(dc, "L", self.s(20), self.s(72), self.s(32), self.s(86), self.fonts.mono_tiny, COL_SKY, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            self.paint_bar(dc, self.s(34), self.s(75), self.s(264), self.s(7), self.meter_l, self.peak_hold_l, COL_SKY);
-            draw_text(dc, "R", self.s(20), self.s(88), self.s(32), self.s(102), self.fonts.mono_tiny, COL_PURPLE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            self.paint_bar(dc, self.s(34), self.s(91), self.s(264), self.s(7), self.meter_r, self.peak_hold_r, COL_PURPLE);
-        }
 
-        // --- Master Stereo Card (y = 116..154) ---
         unsafe {
-            let m_bg = if self.hover == HitZone::MasterToggle { COL_HOVER } else { COL_SURFACE };
-            let m_bdr = if self.cfg.enabled { COL_SKY } else { COL_BORDER };
-            fill_round_rect(dc, self.s(12), self.s(116), self.s(308), self.s(154), self.s(8), m_bg, m_bdr);
-            draw_text(dc, "Stereo Microphone", self.s(22), self.s(119), self.s(244), self.s(136), self.fonts.bold, COL_BRIGHT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(46),
+                self.s(308),
+                self.s(132),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
             draw_text(
                 dc,
-                if self.master_dirty { "Rejoin voice channel to apply" } else { "2ch 510 kbps CELT pipeline" },
-                self.s(22),
-                self.s(135),
-                self.s(244),
-                self.s(151),
+                &codec_line,
+                self.s(20),
+                self.s(50),
+                self.s(300),
+                self.s(66),
                 self.fonts.small,
-                if self.master_dirty { COL_GOLD } else { COL_MUTED },
+                codec_col,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            self.paint_switch(dc, self.s(262), self.s(125), self.cfg.enabled);
+            // L & R peak meters
+            draw_text(
+                dc,
+                "L",
+                self.s(20),
+                self.s(66),
+                self.s(32),
+                self.s(79),
+                self.fonts.mono_tiny,
+                COL_SKY,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.paint_bar(
+                dc,
+                self.s(34),
+                self.s(69),
+                self.s(264),
+                self.s(6),
+                self.meter_l,
+                self.peak_hold_l,
+                COL_SKY,
+            );
+            draw_text(
+                dc,
+                "R",
+                self.s(20),
+                self.s(79),
+                self.s(32),
+                self.s(92),
+                self.fonts.mono_tiny,
+                COL_PURPLE,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.paint_bar(
+                dc,
+                self.s(34),
+                self.s(82),
+                self.s(264),
+                self.s(6),
+                self.meter_r,
+                self.peak_hold_r,
+                COL_PURPLE,
+            );
+
+            // Stereo Phase Correlation Bar (-1 .. 0 .. +1) at y = 93..107
+            draw_text(
+                dc,
+                "Ø",
+                self.s(20),
+                self.s(93),
+                self.s(32),
+                self.s(107),
+                self.fonts.mono_tiny,
+                COL_MUTED,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let cl = self.s(34);
+            let cw = self.s(210);
+            let cy = self.s(97);
+            let ch = self.s(5).max(4);
+            fill_round_rect(dc, cl, cy, cl + cw, cy + ch, ch, COL_INSET, COL_INSET);
+            // Center tick (0 = ideal wide stereo)
+            let cx = cl + cw / 2;
+            fill_rect(dc, cx, cy - 1, cx + self.s(1).max(1), cy + ch + 1, COL_BORDER);
+            if self.telemetry.active {
+                let norm = ((self.smooth_corr + 1.0) * 0.5).clamp(0.0, 1.0);
+                let mx = cl + ((cw as f32) * norm) as i32;
+                let corr_col = if self.smooth_corr < -0.35 {
+                    COL_ROSE
+                } else if self.smooth_corr > 0.96 {
+                    COL_GOLD
+                } else {
+                    COL_LIME
+                };
+                let (fl, fr) = if mx >= cx { (cx, mx) } else { (mx, cx) };
+                if fr - fl >= 2 {
+                    fill_round_rect(dc, fl, cy, fr, cy + ch, ch, corr_col, corr_col);
+                }
+                fill_rect(
+                    dc,
+                    mx - self.s(1).max(1),
+                    cy - 1,
+                    mx + self.s(2).max(2),
+                    cy + ch + 1,
+                    COL_BRIGHT,
+                );
+            }
+            let corr_txt = if self.telemetry.gate_closed {
+                "GATE".to_string()
+            } else if self.telemetry.clipping {
+                if self.cfg.hard_clip {
+                    "CLIP".to_string()
+                } else {
+                    "LIMIT".to_string()
+                }
+            } else if self.telemetry.active {
+                format!("{:+.2}", self.smooth_corr)
+            } else {
+                "0.00".to_string()
+            };
+            let corr_txt_col = if self.telemetry.gate_closed {
+                COL_PURPLE
+            } else if self.telemetry.clipping {
+                COL_ROSE
+            } else if self.telemetry.active && self.smooth_corr > 0.96 {
+                COL_GOLD
+            } else {
+                COL_MUTED
+            };
+            draw_text(
+                dc,
+                &corr_txt,
+                self.s(248),
+                self.s(92),
+                self.s(300),
+                self.s(107),
+                self.fonts.mono_tiny,
+                corr_txt_col,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // WASAPI Windows Mic Check Strip (y = 110..129)
+            let w_info = self.telemetry.wasapi;
+            let warn = w_info.needs_warning();
+            let strip_hov = self.hover == HitZone::WasapiStrip;
+            let strip_bg = if warn {
+                if strip_hov { COL_HOVER } else { COL_INSET }
+            } else if strip_hov {
+                COL_HOVER
+            } else {
+                COL_SURFACE
+            };
+            let strip_bdr = if warn { COL_GOLD } else { COL_SURFACE };
+            fill_round_rect(
+                dc,
+                self.s(18),
+                self.s(110),
+                self.s(276),
+                self.s(128),
+                self.s(5),
+                strip_bg,
+                strip_bdr,
+            );
+            let strip_txt = if warn {
+                format!("! Win Mic: {} (click to fix)", w_info.summary())
+            } else if w_info.probed {
+                format!("✓ Win Mic: {}", w_info.summary())
+            } else {
+                "Checking Windows capture format...".to_string()
+            };
+            draw_text(
+                dc,
+                &strip_txt,
+                self.s(23),
+                self.s(110),
+                self.s(273),
+                self.s(128),
+                self.fonts.tiny,
+                if warn {
+                    COL_GOLD
+                } else if w_info.is_stereo_48k() {
+                    COL_LIME
+                } else {
+                    COL_MUTED
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let rec_hov = self.hover == HitZone::WasapiRecheck;
+            fill_round_rect(
+                dc,
+                self.s(279),
+                self.s(110),
+                self.s(302),
+                self.s(128),
+                self.s(5),
+                if rec_hov { COL_HOVER } else { COL_INSET },
+                if rec_hov { COL_SKY } else { COL_BORDER },
+            );
+            draw_text(
+                dc,
+                "↻",
+                self.s(279),
+                self.s(110),
+                self.s(302),
+                self.s(128),
+                self.fonts.bold,
+                if rec_hov { COL_BRIGHT } else { COL_MUTED },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
-        // --- Volume Booster Card (y = 162..244) ---
+        // --- 3-Tab Bar (y = 138..164) ---
+        let tabs = [
+            (Tab::Main, "Main", 12, 108),
+            (Tab::Dsp, "DSP", 112, 208),
+            (Tab::Codec, "Codec", 212, 308),
+        ];
+        for (t, lbl, l, r) in tabs {
+            let active = self.tab == t;
+            let hov = self.hover == HitZone::TabBtn(t);
+            let bg = if active {
+                COL_SKY
+            } else if hov {
+                COL_HOVER
+            } else {
+                COL_SURFACE
+            };
+            let bdr = if active { COL_SKY } else { COL_BORDER };
+            unsafe {
+                fill_round_rect(dc, self.s(l), self.s(138), self.s(r), self.s(164), self.s(6), bg, bdr);
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(l),
+                    self.s(138),
+                    self.s(r),
+                    self.s(164),
+                    self.fonts.bold,
+                    if active { COL_BG } else { COL_TEXT },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        match self.tab {
+            Tab::Main => unsafe { self.paint_tab_main(dc) },
+            Tab::Dsp => unsafe { self.paint_tab_dsp(dc) },
+            Tab::Codec => unsafe { self.paint_tab_codec(dc) },
+        }
+
+        unsafe { self.paint_footer(dc) };
+    }
+
+    unsafe fn paint_tab_main(&self, dc: HDC) {
+        // --- Master Stereo Card (y = 170..208) ---
+        unsafe {
+            let m_bg = if self.hover == HitZone::MasterToggle {
+                COL_HOVER
+            } else {
+                COL_SURFACE
+            };
+            let m_bdr = if self.cfg.enabled { COL_SKY } else { COL_BORDER };
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(170),
+                self.s(308),
+                self.s(208),
+                self.s(8),
+                m_bg,
+                m_bdr,
+            );
+            draw_text(
+                dc,
+                "Stereo Microphone",
+                self.s(22),
+                self.s(173),
+                self.s(244),
+                self.s(190),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                if self.master_dirty {
+                    "Rejoin voice channel to apply"
+                } else {
+                    "2ch 510 kbps CELT pipeline"
+                },
+                self.s(22),
+                self.s(189),
+                self.s(244),
+                self.s(205),
+                self.fonts.small,
+                if self.master_dirty {
+                    COL_GOLD
+                } else {
+                    COL_MUTED
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.paint_switch(dc, self.s(262), self.s(179), self.cfg.enabled);
+        }
+
+        // --- Profiles Card (y = 214..264) ---
+        let detected = AudioProfile::detect(&self.cfg);
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(214),
+                self.s(308),
+                self.s(264),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Profiles",
+                self.s(20),
+                self.s(218),
+                self.s(160),
+                self.s(233),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                detected.map(|p| p.label()).unwrap_or("Custom"),
+                self.s(180),
+                self.s(218),
+                self.s(300),
+                self.s(233),
+                self.fonts.mono_tiny,
+                if detected.is_some() {
+                    COL_PURPLE
+                } else {
+                    COL_MUTED
+                },
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        let pw = 66;
+        let pgap = 5;
+        for (i, &prof) in AudioProfile::ALL.iter().enumerate() {
+            let bx = 20 + (i as i32) * (pw + pgap);
+            let active = detected == Some(prof);
+            let hov = self.hover == HitZone::ProfileBtn(i);
+            let act_col = if prof == AudioProfile::Boost {
+                COL_ROSE
+            } else {
+                COL_PURPLE
+            };
+            let bg = if active {
+                act_col
+            } else if hov {
+                COL_HOVER
+            } else {
+                COL_INSET
+            };
+            let bdr = if active { act_col } else { COL_BORDER };
+            unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(bx),
+                    self.s(236),
+                    self.s(bx + pw),
+                    self.s(258),
+                    self.s(5),
+                    bg,
+                    bdr,
+                );
+                draw_text(
+                    dc,
+                    prof.label(),
+                    self.s(bx),
+                    self.s(236),
+                    self.s(bx + pw),
+                    self.s(258),
+                    self.fonts.bold,
+                    if active { COL_BG } else { COL_TEXT },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- Volume Booster Card (y = 270..364) ---
         let gain_text = if self.cfg.gain_db > 0 {
             format!("+{} dB", self.cfg.gain_db)
         } else {
@@ -1485,55 +2395,626 @@ impl UiState {
             COL_SKY
         };
         unsafe {
-            fill_round_rect(dc, self.s(12), self.s(162), self.s(308), self.s(244), self.s(8), COL_SURFACE, COL_BORDER);
-            draw_text(dc, "Volume Booster", self.s(20), self.s(168), self.s(160), self.s(186), self.fonts.bold, COL_BRIGHT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(270),
+                self.s(308),
+                self.s(364),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Volume Booster",
+                self.s(20),
+                self.s(276),
+                self.s(124),
+                self.s(294),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            // Soft / Hard Clip pill
+            let hc_hov = self.hover == HitZone::HardClipToggle;
+            let hc_bg = if self.cfg.hard_clip {
+                COL_ROSE
+            } else if hc_hov {
+                COL_HOVER
+            } else {
+                COL_INSET
+            };
+            let hc_bdr = if self.cfg.hard_clip {
+                COL_ROSE
+            } else {
+                COL_BORDER
+            };
+            fill_round_rect(
+                dc,
+                self.s(126),
+                self.s(276),
+                self.s(184),
+                self.s(294),
+                self.s(5),
+                hc_bg,
+                hc_bdr,
+            );
+            draw_text(
+                dc,
+                if self.cfg.hard_clip { "HARD" } else { "SOFT" },
+                self.s(126),
+                self.s(276),
+                self.s(184),
+                self.s(294),
+                self.fonts.mono_tiny,
+                if self.cfg.hard_clip {
+                    COL_BG
+                } else {
+                    COL_MUTED
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
             if self.telemetry.clipping {
-                fill_round_rect(dc, self.s(190), self.s(170), self.s(236), self.s(184), self.s(4), COL_INSET, COL_ROSE);
-                draw_text(dc, "LIMIT", self.s(190), self.s(170), self.s(236), self.s(184), self.fonts.mono_tiny, COL_ROSE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                fill_round_rect(
+                    dc,
+                    self.s(190),
+                    self.s(278),
+                    self.s(236),
+                    self.s(292),
+                    self.s(4),
+                    COL_INSET,
+                    COL_ROSE,
+                );
+                draw_text(
+                    dc,
+                    if self.cfg.hard_clip { "CLIP" } else { "LIMIT" },
+                    self.s(190),
+                    self.s(278),
+                    self.s(236),
+                    self.s(292),
+                    self.fonts.mono_tiny,
+                    COL_ROSE,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
             }
-            draw_text(dc, &gain_text, self.s(238), self.s(168), self.s(300), self.s(186), self.fonts.mono_bold, gain_col, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            draw_text(
+                dc,
+                &gain_text,
+                self.s(238),
+                self.s(276),
+                self.s(300),
+                self.s(294),
+                self.fonts.mono_bold,
+                gain_col,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
-        // 5 gain preset pills
         let btn_w = 52;
         let btn_gap = 5;
         for (i, (&db, &lbl)) in GAIN_PRESETS.iter().zip(GAIN_LABELS.iter()).enumerate() {
             let bx = 20 + (i as i32) * (btn_w + btn_gap);
             let active = self.cfg.gain_db == db;
             let hovered = self.hover == HitZone::GainPreset(i);
-            let act_col = if db > 15 { COL_ROSE } else if db > 0 { COL_LIME } else { COL_SKY };
-            let fill = if active { act_col } else if hovered { COL_HOVER } else { COL_INSET };
+            let act_col = if db > 15 {
+                COL_ROSE
+            } else if db > 0 {
+                COL_LIME
+            } else {
+                COL_SKY
+            };
+            let fill = if active {
+                act_col
+            } else if hovered {
+                COL_HOVER
+            } else {
+                COL_INSET
+            };
             let bdr = if active { act_col } else { COL_BORDER };
             unsafe {
-                fill_round_rect(dc, self.s(bx), self.s(192), self.s(bx + btn_w), self.s(214), self.s(5), fill, bdr);
-                draw_text(dc, lbl, self.s(bx), self.s(192), self.s(bx + btn_w), self.s(214), self.fonts.bold, if active { COL_BG } else { COL_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                fill_round_rect(
+                    dc,
+                    self.s(bx),
+                    self.s(302),
+                    self.s(bx + btn_w),
+                    self.s(324),
+                    self.s(5),
+                    fill,
+                    bdr,
+                );
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(bx),
+                    self.s(302),
+                    self.s(bx + btn_w),
+                    self.s(324),
+                    self.fonts.bold,
+                    if active { COL_BG } else { COL_TEXT },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
             }
         }
 
-        // Gain slider (-12 dB .. +30 dB) with 0 dB center notch
-        let track_l = self.s(24);
-        let track_r = self.s(296);
-        let track_y = self.s(229);
-        let track_h = self.s(4).max(4);
-        let range = (MAX_GAIN_DB - MIN_GAIN_DB) as f32;
-        let zf = (0 - MIN_GAIN_DB) as f32 / range;
-        let cf = (self.cfg.gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB) - MIN_GAIN_DB) as f32 / range;
-        let zx = track_l + ((track_r - track_l) as f32 * zf) as i32;
-        let tx = track_l + ((track_r - track_l) as f32 * cf) as i32;
-        let thumb_r = self.s(7);
         unsafe {
-            fill_round_rect(dc, track_l, track_y - track_h / 2, track_r, track_y + track_h / 2 + 1, track_h, COL_INSET, COL_INSET);
-            fill_rect(dc, zx, track_y - self.s(5), zx + self.s(2).max(1), track_y + self.s(6), COL_BORDER);
-            let (fl, fr) = if tx >= zx { (zx, tx) } else { (tx, zx) };
-            if fr - fl >= 2 {
-                fill_round_rect(dc, fl, track_y - track_h / 2, fr, track_y + track_h / 2 + 1, track_h, gain_col, gain_col);
-            }
-            fill_circle(dc, tx - thumb_r, track_y - thumb_r, thumb_r * 2, COL_BRIGHT);
+            self.paint_slider_bar(
+                dc,
+                24,
+                296,
+                344,
+                (self.cfg.gain_db - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32,
+                (0 - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32,
+                gain_col,
+            );
         }
 
-        // --- Flat Tokyo Toggle List (y = 250..426) ---
+        // --- Global Hotkeys Quick Card (y = 370..468) ---
         unsafe {
-            fill_round_rect(dc, self.s(12), self.s(250), self.s(308), self.s(426), self.s(8), COL_SURFACE, COL_BORDER);
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(370),
+                self.s(308),
+                self.s(468),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Global Hotkeys",
+                self.s(20),
+                self.s(374),
+                self.s(200),
+                self.s(390),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let rows = [
+                ("Alt+Shift+S", "Show / hide overlay"),
+                ("Alt+Shift+T", "Toggle stereo ON / OFF"),
+                ("Alt+Shift+B", "Toggle gain boost"),
+                ("Alt+Shift+P", "Cycle audio profile"),
+            ];
+            for (i, (key, desc)) in rows.iter().enumerate() {
+                let ry = 392 + (i as i32) * 18;
+                draw_text(
+                    dc,
+                    key,
+                    self.s(20),
+                    self.s(ry),
+                    self.s(110),
+                    self.s(ry + 17),
+                    self.fonts.mono_tiny,
+                    COL_SKY,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    desc,
+                    self.s(112),
+                    self.s(ry),
+                    self.s(300),
+                    self.s(ry + 17),
+                    self.fonts.small,
+                    COL_MUTED,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+    }
+
+    unsafe fn paint_tab_dsp(&self, dc: HDC) {
+        // --- Spatial Card (y = 170..268) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(170),
+                self.s(308),
+                self.s(268),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Stereo Spatializer",
+                self.s(20),
+                self.s(175),
+                self.s(200),
+                self.s(192),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Swap L/R toggle pill
+            let sw_hov = self.hover == HitZone::SwapLrToggle;
+            let sw_bg = if self.cfg.swap_lr {
+                COL_PURPLE
+            } else if sw_hov {
+                COL_HOVER
+            } else {
+                COL_INSET
+            };
+            fill_round_rect(
+                dc,
+                self.s(234),
+                self.s(175),
+                self.s(300),
+                self.s(193),
+                self.s(5),
+                sw_bg,
+                if self.cfg.swap_lr {
+                    COL_PURPLE
+                } else {
+                    COL_BORDER
+                },
+            );
+            draw_text(
+                dc,
+                "Swap L/R",
+                self.s(234),
+                self.s(175),
+                self.s(300),
+                self.s(193),
+                self.fonts.tiny,
+                if self.cfg.swap_lr { COL_BG } else { COL_TEXT },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Width row (y = 196..214)
+            draw_text(
+                dc,
+                "Width",
+                self.s(20),
+                self.s(196),
+                self.s(76),
+                self.s(214),
+                self.fonts.small,
+                COL_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.paint_slider_bar(
+                dc,
+                82,
+                252,
+                205,
+                (self.cfg.stereo_width as f32) / 200.0,
+                0.5,
+                if self.cfg.stereo_width == 0 {
+                    COL_GOLD
+                } else {
+                    COL_SKY
+                },
+            );
+            draw_text(
+                dc,
+                &format!("{}%", self.cfg.stereo_width),
+                self.s(258),
+                self.s(196),
+                self.s(300),
+                self.s(214),
+                self.fonts.mono_tiny,
+                COL_BRIGHT,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Balance row (y = 216..234)
+            draw_text(
+                dc,
+                "Balance",
+                self.s(20),
+                self.s(216),
+                self.s(76),
+                self.s(234),
+                self.fonts.small,
+                COL_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.paint_slider_bar(
+                dc,
+                82,
+                252,
+                225,
+                (self.cfg.balance + 100) as f32 / 200.0,
+                0.5,
+                COL_PURPLE,
+            );
+            let bal_txt = if self.cfg.balance == 0 {
+                "C".to_string()
+            } else if self.cfg.balance < 0 {
+                format!("L{}", -self.cfg.balance)
+            } else {
+                format!("R{}", self.cfg.balance)
+            };
+            draw_text(
+                dc,
+                &bal_txt,
+                self.s(258),
+                self.s(216),
+                self.s(300),
+                self.s(234),
+                self.fonts.mono_tiny,
+                COL_BRIGHT,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Haas Mono->Stereo pills (y = 240..260)
+            draw_text(
+                dc,
+                "Haas",
+                self.s(20),
+                self.s(240),
+                self.s(64),
+                self.s(260),
+                self.fonts.small,
+                COL_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let hw = 44;
+            let hgap = 4;
+            for (i, (&ms, &lbl)) in HAAS_PRESETS.iter().zip(HAAS_LABELS.iter()).enumerate() {
+                let bx = 66 + (i as i32) * (hw + hgap);
+                let active = self.cfg.haas_ms == ms;
+                let hov = self.hover == HitZone::HaasPreset(i);
+                let bg = if active {
+                    if ms == 0 { COL_SKY } else { COL_LIME }
+                } else if hov {
+                    COL_HOVER
+                } else {
+                    COL_INSET
+                };
+                let bdr = if active { bg } else { COL_BORDER };
+                fill_round_rect(
+                    dc,
+                    self.s(bx),
+                    self.s(240),
+                    self.s(bx + hw),
+                    self.s(260),
+                    self.s(5),
+                    bg,
+                    bdr,
+                );
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(bx),
+                    self.s(240),
+                    self.s(bx + hw),
+                    self.s(260),
+                    self.fonts.tiny,
+                    if active { COL_BG } else { COL_TEXT },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- 3-Band EQ Card (y = 274..372) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(274),
+                self.s(308),
+                self.s(372),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "3-Band EQ",
+                self.s(20),
+                self.s(279),
+                self.s(200),
+                self.s(296),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let rst_hov = self.hover == HitZone::EqResetBtn;
+            fill_round_rect(
+                dc,
+                self.s(252),
+                self.s(279),
+                self.s(300),
+                self.s(297),
+                self.s(5),
+                if rst_hov { COL_HOVER } else { COL_INSET },
+                if rst_hov { COL_SKY } else { COL_BORDER },
+            );
+            draw_text(
+                dc,
+                "Reset",
+                self.s(252),
+                self.s(279),
+                self.s(300),
+                self.s(297),
+                self.fonts.tiny,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let eq_rows = [
+                ("Bass", self.cfg.eq_bass_db, 301, COL_ROSE),
+                ("Mid", self.cfg.eq_mid_db, 323, COL_GOLD),
+                ("Treble", self.cfg.eq_treble_db, 345, COL_SKY),
+            ];
+            for (lbl, db, y, col) in eq_rows {
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(20),
+                    self.s(y),
+                    self.s(76),
+                    self.s(y + 18),
+                    self.fonts.small,
+                    COL_TEXT,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let frac = (db - MIN_EQ_DB) as f32 / (MAX_EQ_DB - MIN_EQ_DB) as f32;
+                self.paint_slider_bar(dc, 82, 252, y + 9, frac, 0.5, col);
+                let txt = if db > 0 {
+                    format!("+{db}dB")
+                } else {
+                    format!("{db}dB")
+                };
+                draw_text(
+                    dc,
+                    &txt,
+                    self.s(258),
+                    self.s(y),
+                    self.s(300),
+                    self.s(y + 18),
+                    self.fonts.mono_tiny,
+                    if db == 0 { COL_MUTED } else { COL_BRIGHT },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- Dynamics Card (y = 378..468) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(378),
+                self.s(308),
+                self.s(468),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Dynamics & Gate",
+                self.s(20),
+                self.s(382),
+                self.s(220),
+                self.s(398),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            if self.telemetry.gate_closed {
+                draw_text(
+                    dc,
+                    "MUTED",
+                    self.s(240),
+                    self.s(382),
+                    self.s(300),
+                    self.s(398),
+                    self.fonts.mono_tiny,
+                    COL_PURPLE,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            let dyn_btns = [
+                (HitZone::HpfToggle, "HPF 80Hz", self.cfg.hpf_enabled, 20, 110, COL_LIME),
+                (HitZone::CompToggle, "Compress", self.cfg.compressor, 115, 205, COL_SKY),
+                (HitZone::HardClipToggle, "Hard Clip", self.cfg.hard_clip, 210, 300, COL_ROSE),
+            ];
+            for (hz, lbl, on, l, r, col) in dyn_btns {
+                let hov = self.hover == hz;
+                let bg = if on {
+                    col
+                } else if hov {
+                    COL_HOVER
+                } else {
+                    COL_INSET
+                };
+                let bdr = if on { col } else { COL_BORDER };
+                fill_round_rect(
+                    dc,
+                    self.s(l),
+                    self.s(404),
+                    self.s(r),
+                    self.s(426),
+                    self.s(5),
+                    bg,
+                    bdr,
+                );
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(l),
+                    self.s(404),
+                    self.s(r),
+                    self.s(426),
+                    self.fonts.bold,
+                    if on { COL_BG } else { COL_TEXT },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            draw_text(
+                dc,
+                "Gate",
+                self.s(20),
+                self.s(438),
+                self.s(64),
+                self.s(458),
+                self.fonts.small,
+                COL_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let gw = 44;
+            let ggap = 4;
+            for (i, (&db, &lbl)) in GATE_PRESETS.iter().zip(GATE_LABELS.iter()).enumerate() {
+                let bx = 66 + (i as i32) * (gw + ggap);
+                let active = self.cfg.gate_db == db;
+                let hov = self.hover == HitZone::GatePreset(i);
+                let bg = if active {
+                    if db == GATE_OFF_DB { COL_SKY } else { COL_PURPLE }
+                } else if hov {
+                    COL_HOVER
+                } else {
+                    COL_INSET
+                };
+                let bdr = if active { bg } else { COL_BORDER };
+                fill_round_rect(
+                    dc,
+                    self.s(bx),
+                    self.s(438),
+                    self.s(bx + gw),
+                    self.s(458),
+                    self.s(5),
+                    bg,
+                    bdr,
+                );
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(bx),
+                    self.s(438),
+                    self.s(bx + gw),
+                    self.s(458),
+                    self.fonts.tiny,
+                    if active { COL_BG } else { COL_TEXT },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+    }
+
+    unsafe fn paint_tab_codec(&self, dc: HDC) {
+        // --- 7 Opus & APM Toggles Card (y = 170..346) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(170),
+                self.s(308),
+                self.s(346),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
         }
         let values = [
             self.cfg.cbr,
@@ -1545,42 +3026,247 @@ impl UiState {
             self.cfg.apm_stereo_guard,
         ];
         for (i, (&lbl, &on)) in TOGGLE_LABELS.iter().zip(values.iter()).enumerate() {
-            let ry = 254 + (i as i32) * 24;
-            if self.hover == HitZone::Toggle(i) {
-                unsafe { fill_round_rect(dc, self.s(15), self.s(ry), self.s(305), self.s(ry + 24), self.s(5), COL_HOVER, COL_HOVER) };
+            let ry = 174 + (i as i32) * 24;
+            if self.hover == HitZone::CodecToggle(i) {
+                unsafe {
+                    fill_round_rect(
+                        dc,
+                        self.s(15),
+                        self.s(ry),
+                        self.s(305),
+                        self.s(ry + 24),
+                        self.s(5),
+                        COL_HOVER,
+                        COL_HOVER,
+                    );
+                }
             }
             unsafe {
-                fill_circle(dc, self.s(21), self.s(ry + 9), self.s(6), if on { COL_LIME } else { COL_SUBTLE });
-                draw_text(dc, lbl, self.s(34), self.s(ry), self.s(252), self.s(ry + 24), self.fonts.reg, if on { COL_BRIGHT } else { COL_MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                draw_text(dc, if on { "ON" } else { "OFF" }, self.s(264), self.s(ry), self.s(300), self.s(ry + 24), self.fonts.mono_tiny, if on { COL_SKY } else { COL_SUBTLE }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                fill_circle(
+                    dc,
+                    self.s(21),
+                    self.s(ry + 9),
+                    self.s(6),
+                    if on { COL_LIME } else { COL_SUBTLE },
+                );
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(34),
+                    self.s(ry),
+                    self.s(252),
+                    self.s(ry + 24),
+                    self.fonts.reg,
+                    if on { COL_BRIGHT } else { COL_MUTED },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    if on { "ON" } else { "OFF" },
+                    self.s(264),
+                    self.s(ry),
+                    self.s(300),
+                    self.s(ry + 24),
+                    self.fonts.mono_tiny,
+                    if on { COL_SKY } else { COL_SUBTLE },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
             }
         }
 
-        // --- Clickable Credits & Hint Footer (y = 430..464) ---
+        // --- Setup & Updates Card (y = 354..468) ---
+        let (checking, _, _, upd_msg) = crate::update_status_snapshot();
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(354),
+                self.s(308),
+                self.s(468),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Audio Setup & Updates",
+                self.s(20),
+                self.s(358),
+                self.s(300),
+                self.s(376),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let snd_hov = self.hover == HitZone::OpenSoundBtn;
+            fill_round_rect(
+                dc,
+                self.s(20),
+                self.s(382),
+                self.s(156),
+                self.s(408),
+                self.s(6),
+                if snd_hov { COL_HOVER } else { COL_INSET },
+                if snd_hov { COL_SKY } else { COL_BORDER },
+            );
+            draw_text(
+                dc,
+                "Sound Settings",
+                self.s(20),
+                self.s(382),
+                self.s(156),
+                self.s(408),
+                self.fonts.bold,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let chk_mic_hov = self.hover == HitZone::WasapiRecheck;
+            fill_round_rect(
+                dc,
+                self.s(164),
+                self.s(382),
+                self.s(300),
+                self.s(408),
+                self.s(6),
+                if chk_mic_hov { COL_HOVER } else { COL_INSET },
+                if chk_mic_hov { COL_SKY } else { COL_BORDER },
+            );
+            draw_text(
+                dc,
+                "Recheck Mic",
+                self.s(164),
+                self.s(382),
+                self.s(300),
+                self.s(408),
+                self.fonts.bold,
+                COL_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let upd_hov = self.hover == HitZone::CheckUpdateBtn;
+            fill_round_rect(
+                dc,
+                self.s(20),
+                self.s(416),
+                self.s(300),
+                self.s(442),
+                self.s(6),
+                if upd_hov { COL_HOVER } else { COL_INSET },
+                if upd_hov { COL_SKY } else { COL_BORDER },
+            );
+            draw_text(
+                dc,
+                if checking {
+                    "Checking GitHub..."
+                } else {
+                    "Check for Updates"
+                },
+                self.s(20),
+                self.s(416),
+                self.s(300),
+                self.s(442),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let st_txt = if upd_msg.is_empty() {
+                format!("Installed v{}", updater::APP_VERSION)
+            } else {
+                upd_msg
+            };
+            draw_text(
+                dc,
+                &st_txt,
+                self.s(20),
+                self.s(446),
+                self.s(300),
+                self.s(464),
+                self.fonts.tiny,
+                COL_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
+    unsafe fn paint_footer(&self, dc: HDC) {
         let link_hovered = self.hover == HitZone::CreditsLink;
         unsafe {
             draw_text(
                 dc,
                 "by 99f9 · github.com/99f9",
                 self.s(12),
-                self.s(430),
+                self.s(476),
                 self.s(308),
-                self.s(448),
-                if link_hovered { self.fonts.bold_underline } else { self.fonts.bold },
+                self.s(494),
+                if link_hovered {
+                    self.fonts.bold_underline
+                } else {
+                    self.fonts.bold
+                },
                 if link_hovered { COL_ROSE } else { COL_PURPLE },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
                 dc,
-                "510k Stereo · Alt+Shift+S hide/show · Drag header",
+                &format!(
+                    "v{} · Alt+Shift+S hide/show · Drag header",
+                    updater::APP_VERSION
+                ),
                 self.s(12),
-                self.s(447),
+                self.s(494),
                 self.s(308),
-                self.s(463),
+                self.s(511),
                 self.fonts.small,
                 COL_SUBTLE,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+        }
+    }
+
+    unsafe fn paint_slider_bar(
+        &self,
+        dc: HDC,
+        l_log: i32,
+        r_log: i32,
+        y_log: i32,
+        val_frac: f32,
+        zero_frac: f32,
+        col: COLORREF,
+    ) {
+        let tl = self.s(l_log);
+        let tr = self.s(r_log);
+        let ty = self.s(y_log);
+        let th = self.s(4).max(3);
+        let zx = tl + ((tr - tl) as f32 * zero_frac.clamp(0.0, 1.0)) as i32;
+        let tx = tl + ((tr - tl) as f32 * val_frac.clamp(0.0, 1.0)) as i32;
+        let thumb_r = self.s(6);
+        unsafe {
+            fill_round_rect(
+                dc,
+                tl,
+                ty - th / 2,
+                tr,
+                ty + th / 2 + 1,
+                th,
+                COL_INSET,
+                COL_INSET,
+            );
+            fill_rect(
+                dc,
+                zx,
+                ty - self.s(4),
+                zx + self.s(1).max(1),
+                ty + self.s(5),
+                COL_BORDER,
+            );
+            let (fl, fr) = if tx >= zx { (zx, tx) } else { (tx, zx) };
+            if fr - fl >= 2 {
+                fill_round_rect(dc, fl, ty - th / 2, fr, ty + th / 2 + 1, th, col, col);
+            }
+            fill_circle(dc, tx - thumb_r, ty - thumb_r, thumb_r * 2, COL_BRIGHT);
         }
     }
 
@@ -1609,7 +3295,11 @@ impl UiState {
         }
         if peak_hold > 0.03 && w >= 60 {
             let px = x + (((w - 2) as f32) * peak_hold.clamp(0.0, 1.0)) as i32;
-            let pcol = if peak_hold > 0.92 { COL_ROSE } else { COL_BRIGHT };
+            let pcol = if peak_hold > 0.92 {
+                COL_ROSE
+            } else {
+                COL_BRIGHT
+            };
             unsafe { fill_rect(dc, px, y, px + self.s(2).max(2), y + h, pcol) };
         }
     }
@@ -1698,14 +3388,13 @@ unsafe extern "system" fn ui_thread_proc(_param: *mut c_void) -> DWORD {
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_TOGGLE_ID,
-            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-            b'S' as UINT,
-        );
+        let mods = MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_UI, mods, b'S' as UINT);
+        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_STEREO, mods, b'T' as UINT);
+        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_BOOST, mods, b'B' as UINT);
+        let _ = RegisterHotKey(hwnd, HOTKEY_CYCLE_PROFILE, mods, b'P' as UINT);
         SetTimer(hwnd, TIMER_SYNC, 150, core::ptr::null());
-        SetTimer(hwnd, TIMER_TELEMETRY, 500, core::ptr::null());
+        SetTimer(hwnd, TIMER_TELEMETRY, 400, core::ptr::null());
         (*state_ptr).sync_with_owner(true);
     }
 
@@ -1758,10 +3447,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_HOTKEY => {
-            if wparam as i32 == HOTKEY_TOGGLE_ID {
-                state.user_hidden = !state.user_hidden;
-                unsafe { state.sync_with_owner(true) };
-            }
+            unsafe { state.handle_hotkey(wparam as i32) };
             0
         }
         WM_SETCURSOR => {
@@ -1790,8 +3476,8 @@ unsafe extern "system" fn wnd_proc(
             let lx = state.to_logical(px);
             let ly = state.to_logical(py);
 
-            if state.dragging_slider {
-                state.set_gain_from_logical_x(lx, false);
+            if let Some(kind) = state.dragging_slider {
+                state.set_slider_from_logical_x(kind, lx, false);
                 return 0;
             }
 
@@ -1835,15 +3521,13 @@ unsafe extern "system" fn wnd_proc(
             state.hover = zone;
 
             match zone {
-                HitZone::GainSlider => {
+                HitZone::Slider(kind) => {
                     if msg == WM_LBUTTONDBLCLK {
-                        state.cfg.gain_db = 0;
-                        state.commit_config();
-                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                        state.reset_slider(kind);
                     } else {
-                        state.dragging_slider = true;
+                        state.dragging_slider = Some(kind);
                         unsafe { SetCapture(hwnd) };
-                        state.set_gain_from_logical_x(lx, false);
+                        state.set_slider_from_logical_x(kind, lx, false);
                     }
                 }
                 HitZone::HeaderDrag | HitZone::PillBody => {
@@ -1861,8 +3545,8 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP => {
-            if state.dragging_slider {
-                state.dragging_slider = false;
+            if state.dragging_slider.is_some() {
+                state.dragging_slider = None;
                 unsafe { ReleaseCapture() };
                 if state.slider_dirty {
                     state.commit_config();
@@ -1899,7 +3583,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
-            if !state.is_minimized() && !(state.update_screen && state.update_info.is_some()) {
+            if !state.is_minimized()
+                && !((state.update_screen || state.is_critical_update())
+                    && state.update_info.is_some())
+            {
                 let mut pt = POINT {
                     x: (lparam & 0xFFFF) as i16 as i32,
                     y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
@@ -1907,11 +3594,38 @@ unsafe extern "system" fn wnd_proc(
                 unsafe { ScreenToClient(hwnd, &mut pt) };
                 let lx = state.to_logical(pt.x);
                 let ly = state.to_logical(pt.y);
-                if in_rect(lx, ly, 12, 162, 308, 244) {
-                    let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
+                let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
+                let dir: i16 = if wheel_delta > 0 { 1 } else { -1 };
+
+                if state.tab == Tab::Main && in_rect(lx, ly, 12, 270, 308, 364) {
                     let step = if (wparam & MK_SHIFT) != 0 { 3 } else { 1 };
-                    let delta = if wheel_delta > 0 { step } else { -step };
-                    state.adjust_gain_by(delta);
+                    state.adjust_gain_by(dir * step);
+                } else if state.tab == Tab::Dsp {
+                    if in_rect(lx, ly, 12, 194, 308, 215) {
+                        let next = (state.cfg.stereo_width as i16 + dir * 5).clamp(0, 200) as u16;
+                        state.cfg.stereo_width = next;
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 215, 308, 236) {
+                        state.cfg.balance = (state.cfg.balance + dir * 5).clamp(-100, 100);
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 300, 308, 322) {
+                        state.cfg.eq_bass_db =
+                            (state.cfg.eq_bass_db + dir as i8).clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 322, 308, 344) {
+                        state.cfg.eq_mid_db =
+                            (state.cfg.eq_mid_db + dir as i8).clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 344, 308, 366) {
+                        state.cfg.eq_treble_db =
+                            (state.cfg.eq_treble_db + dir as i8).clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    }
                 }
             }
             0
@@ -1930,7 +3644,10 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 KillTimer(hwnd, TIMER_SYNC);
                 KillTimer(hwnd, TIMER_TELEMETRY);
-                UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+                UnregisterHotKey(hwnd, HOTKEY_TOGGLE_UI);
+                UnregisterHotKey(hwnd, HOTKEY_TOGGLE_STEREO);
+                UnregisterHotKey(hwnd, HOTKEY_TOGGLE_BOOST);
+                UnregisterHotKey(hwnd, HOTKEY_CYCLE_PROFILE);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let mut boxed = Box::from_raw(ptr);
                 boxed.backbuf.destroy();
@@ -2054,6 +3771,22 @@ fn open_url_in_browser(url: &str) {
             verb.as_ptr(),
             target.as_ptr(),
             core::ptr::null(),
+            core::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn open_sound_recording_settings() {
+    let verb = wide_z("open");
+    let file = wide_z("rundll32.exe");
+    let params = wide_z("shell32.dll,Control_RunDLL mmsys.cpl,,1");
+    unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
             core::ptr::null(),
             SW_SHOWNORMAL,
         );

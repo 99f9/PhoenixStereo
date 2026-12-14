@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use phoenix_stereo_shared::{
     calc_stolen_len, opus, parse_pe64_text, resolve_stereo_hooks,
     updater::{self, UpdateCheckResult},
-    ResolvedStereo, StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+    StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
 };
 use win32::*;
 
@@ -159,9 +159,12 @@ fn print_help() {
          IN-APP UI SHORTCUTS:\n\
            Click pill          Expand / minimize settings panel\n\
            Drag header/pill    Move overlay anywhere inside Discord Phoenix (auto-saved)\n\
-           Scroll Volume card  Fine-tune dB boost (+/-1 dB, Shift+Scroll +/-3 dB)\n\
-           Double-click slider Reset volume boost to 0 dB\n\
-           Alt+Shift+S         Hide / show overlay completely\n\
+           Scroll sliders      Fine-tune Gain / Width / Balance / 3-Band EQ\n\
+           Double-click slider Reset slider to default\n\
+           Alt+Shift+S         Hide / show overlay\n\
+           Alt+Shift+T         Toggle stereo ON / OFF\n\
+           Alt+Shift+B         Toggle gain boost\n\
+           Alt+Shift+P         Cycle audio profile (Clean / Vocal / Music / Boost)\n\
            Right-click pill    Hide overlay completely",
         updater::APP_VERSION
     );
@@ -316,16 +319,28 @@ fn verify_binary(path: &Path) -> Result<(), String> {
         text_bytes.len() as f64 / (1024.0 * 1024.0)
     );
 
+    let is_phoenix_2 = effective_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("discord_media_core.dll"))
+        .unwrap_or(false);
+
     let t0 = Instant::now();
     let resolved = resolve_stereo_hooks(text_bytes, text.rva);
     let scan_ms = t0.elapsed().as_millis();
     println!(
-        "  Scanned in {scan_ms} ms | capture_format offsets: sample_rate=+{:#x}, channels=+{:#x}",
-        resolved.capture_sr_off, resolved.capture_ch_off
+        "  Scanned in {scan_ms} ms | capture_format offsets: sample_rate=+{:#x}, channels=+{:#x} | tap_ch=+{:#x}",
+        resolved.capture_sr_off, resolved.capture_ch_off, resolved.tap_ch_off
     );
 
     let mut all_ok = true;
-    for (name, rva_opt) in resolved.entries() {
+    let mut ok_count = 0usize;
+    let mut expected_count = 0usize;
+    for (name, rva_opt, req_on_beta) in resolved.entries() {
+        let required = is_phoenix_2 || req_on_beta;
+        if required {
+            expected_count += 1;
+        }
         if let Some(rva) = rva_opt {
             let off = rva - text.rva;
             let va = text.image_base + rva as u64;
@@ -339,21 +354,23 @@ fn verify_binary(path: &Path) -> Result<(), String> {
                     "  [OK]   {name:32} -> rva={rva:#010x} (va={va:#x}), stolen={stolen_len}B [{}]",
                     prologue.join(" ")
                 );
+                if required {
+                    ok_count += 1;
+                }
             } else {
                 all_ok = false;
                 println!("  [FAIL] {name:32} -> rva={rva:#010x} has unsupported prologue");
             }
-        } else {
+        } else if required {
             all_ok = false;
             println!("  [FAIL] {name:32} -> not uniquely resolved");
+        } else {
+            println!("  [SKIP] {name:32} -> Phoenix 2.0 only (not present in Legacy Beta)");
         }
     }
 
     if all_ok {
-        println!(
-            "Verification PASSED: all {} hooks resolved uniquely.",
-            ResolvedStereo::TOTAL_HOOKS
-        );
+        println!("Verification PASSED: {ok_count}/{expected_count} hooks resolved uniquely.");
         Ok(())
     } else {
         Err("one or more stereo hooks did not uniquely resolve on this binary".to_string())
@@ -725,6 +742,18 @@ fn main() {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
+
+    // Clean up previous DLL backup after a 1-click in-app update, and auto-apply any
+    // pending staged update before attaching to Discord Phoenix.
+    let old_dll = exe_dir.join("phoenix_stereo_hook.dll.old");
+    if old_dll.exists() {
+        let _ = fs::remove_file(&old_dll);
+    }
+    if updater::staged_update_version(&exe_dir).is_some()
+        && updater::launch_staged_update_installer(&exe_dir).is_ok()
+    {
+        return;
+    }
 
     let dll_path = exe_dir.join(HOOK_DLL_NAME);
     if !dll_path.is_file() {

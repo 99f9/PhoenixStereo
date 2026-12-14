@@ -178,8 +178,8 @@ const PAT_BETA_REOPEN_DEV: &[Option<u8>] = aob![
     0x88, 0xD3, 0x48, 0x89, 0xCE, 0x48, 0x81, 0xC1, 0xB0, 0x03, 0x00, 0x00
 ];
 
-/// Resolved RVAs and auto-extracted struct offsets for all 9 stereo hooks.
-/// Works across Official Discord Phoenix 2.0 (`discord_media_core.dll`, Stable & Canary)
+/// Resolved RVAs and auto-extracted struct offsets for all stereo hooks.
+/// Works across Official Discord Phoenix 2.0 (`discord_media_core.dll`, Stable / PTB / Canary)
 /// and Legacy Discord Phoenix Beta (`Discord.exe` / `discord_media.exe`).
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedStereo {
@@ -192,31 +192,37 @@ pub struct ResolvedStereo {
     pub apm_process_capture: Option<usize>,
     pub audio_dev_open: Option<usize>,
     pub audio_dev_reopen: Option<usize>,
+    /// Phoenix 2.0 `audio_pipeline::tap::TapProducer::push` (fixes Mic Test deep-pitch bug).
+    pub tap_producer_push: Option<usize>,
     /// Auto-extracted `AudioDeviceManager` capture format offsets:
-    /// `+0x738 / +0x73c` on Official Phoenix 2.0, `+0x748 / +0x74c` on Legacy Beta.
+    /// `+0x738 / +0x73c` or `+0x820 / +0x824` on Official Phoenix 2.0, `+0x748 / +0x74c` on Legacy Beta.
     pub capture_sr_off: usize,
     pub capture_ch_off: usize,
+    /// Auto-extracted `TapProducer::channels` (`u16`) offset (`+0x20` on Phoenix 2.0).
+    pub tap_ch_off: usize,
 }
 
 impl ResolvedStereo {
-    pub const TOTAL_HOOKS: usize = 9;
+    pub const TOTAL_HOOKS: usize = 10;
 
-    pub fn entries(&self) -> [(&'static str, Option<usize>); 9] {
+    /// Returns `(name, rva, required_on_legacy_beta)` for every hook entry.
+    pub fn entries(&self) -> [(&'static str, Option<usize>, bool); 10] {
         [
-            ("Conn::set_codecs", self.conn_set_codecs),
-            ("OpusEncoder::new", self.opus_encoder_new),
-            ("opus_encoder_create", self.opus_encoder_create),
-            ("opus_encoder_ctl", self.opus_encoder_ctl),
-            ("opus_encode_float", self.opus_encode_float),
-            ("VoiceProcessingStage::configure", self.voice_proc_configure),
-            ("AudioProcessing::process_capture", self.apm_process_capture),
-            ("AudioDeviceManager::open_device", self.audio_dev_open),
-            ("AudioDeviceManager::reopen_device", self.audio_dev_reopen),
+            ("Conn::set_codecs", self.conn_set_codecs, true),
+            ("OpusEncoder::new", self.opus_encoder_new, true),
+            ("opus_encoder_create", self.opus_encoder_create, true),
+            ("opus_encoder_ctl", self.opus_encoder_ctl, true),
+            ("opus_encode_float", self.opus_encode_float, true),
+            ("VoiceProcessingStage::configure", self.voice_proc_configure, true),
+            ("AudioProcessing::process_capture", self.apm_process_capture, true),
+            ("AudioDeviceManager::open_device", self.audio_dev_open, true),
+            ("AudioDeviceManager::reopen_device", self.audio_dev_reopen, true),
+            ("TapProducer::push", self.tap_producer_push, false),
         ]
     }
 
     pub fn resolved_count(&self) -> usize {
-        self.entries().iter().filter(|(_, rva)| rva.is_some()).count()
+        self.entries().iter().filter(|(_, rva, _)| rva.is_some()).count()
     }
 }
 
@@ -548,8 +554,8 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
                         win[m8b + 13],
                         win[m8b + 14],
                     ]) as usize;
-                    if (0x600..=0x900).contains(&sr_off) && ch_off == sr_off + 4 {
-                        if let Some(fn_off) = walk_back_to_prologue(
+                    if (0x600..=0x1200).contains(&sr_off) && ch_off == sr_off + 4 {
+                        let fn_off_opt = walk_back_to_prologue(
                             text,
                             p,
                             0x50,
@@ -557,7 +563,16 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
                                 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
                                 0x53,
                             ],
-                        ) {
+                        )
+                        .or_else(|| {
+                            walk_back_to_prologue(
+                                text,
+                                p,
+                                0x50,
+                                &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53],
+                            )
+                        });
+                        if let Some(fn_off) = fn_off_opt {
                             open_hits.push((text_rva + fn_off, sr_off, ch_off));
                         }
                     }
@@ -603,13 +618,13 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
                             0x800,
                             &[
                                 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-                                0x53, 0x48, 0x81, 0xEC, 0x48, 0x01, 0x00, 0x00,
+                                0x53, 0x48, 0x81, 0xEC,
                             ],
                         ) {
-                            if fn_off + 0x40 <= text.len()
+                            if fn_off + 0x38 <= text.len()
                                 && find_subslice(
-                                    &text[fn_off..fn_off + 0x40],
-                                    &[0x89, 0xD3, 0x48, 0x89, 0xCE],
+                                    &text[fn_off..fn_off + 0x38],
+                                    &[0xFE, 0xFF, 0xFF, 0xFF, 0x89, 0xD3, 0x48, 0x89, 0xCE],
                                 )
                                 .is_some()
                             {
@@ -626,6 +641,50 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
         }
     }
 
+    // 10. audio_pipeline::tap::TapProducer::push (Phoenix 2.0 Stable / PTB / Canary)
+    //     Uniquely identified by its 100ns timestamp overflow guard constant `0x013a92a305532618`
+    //     preceded by `movzx eax, word ptr [rdi + ch_off]; test ax, ax` (`0f b7 47 <off> 66 85 c0`).
+    let mut tap_hits: Vec<(usize, usize)> = Vec::new();
+    let tap_magic = &[0x18, 0x26, 0x53, 0x05, 0xA3, 0x92, 0x3A, 0x01];
+    pos = 0;
+    while pos + tap_magic.len() <= text.len() {
+        if let Some(rel) = find_subslice(&text[pos..], tap_magic) {
+            let p = pos + rel;
+            let lo = p.saturating_sub(0x70);
+            let win = &text[lo..p];
+            if let Some(ch_pos) = win.windows(7).position(|w| {
+                w[0] == 0x0F
+                    && w[1] == 0xB7
+                    && (w[2] & 0xF8) == 0x40
+                    && (0x10..=0x40).contains(&w[3])
+                    && w[4] == 0x66
+                    && w[5] == 0x85
+                    && w[6] == 0xC0
+            }) {
+                let ch_off = win[ch_pos + 3] as usize;
+                if let Some(fn_off) = walk_back_to_prologue(
+                    text,
+                    p,
+                    0x220,
+                    &[
+                        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+                    ],
+                ) {
+                    tap_hits.push((text_rva + fn_off, ch_off));
+                }
+            }
+            pos = p + tap_magic.len();
+        } else {
+            break;
+        }
+    }
+    tap_hits.dedup_by_key(|x| x.0);
+    let (tap_producer_push, tap_ch_off) = if tap_hits.len() == 1 {
+        (Some(tap_hits[0].0), tap_hits[0].1)
+    } else {
+        (None, 0x20)
+    };
+
     ResolvedStereo {
         opus_encoder_ctl,
         opus_encode_float,
@@ -636,21 +695,168 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
         apm_process_capture,
         audio_dev_open,
         audio_dev_reopen,
+        tap_producer_push,
         capture_sr_off,
         capture_ch_off,
+        tap_ch_off,
     }
 }
 
 /// Minimum and maximum microphone gain boost in decibels.
 pub const MIN_GAIN_DB: i16 = -12;
 pub const MAX_GAIN_DB: i16 = 30;
+pub const MIN_EQ_DB: i8 = -12;
+pub const MAX_EQ_DB: i8 = 12;
+pub const GATE_OFF_DB: i16 = -60;
+pub const MAX_GATE_DB: i16 = -15;
+pub const MAX_HAAS_MS: u8 = 20;
 
-/// Runtime audio & overlay UI settings persisted in `phoenix_stereo.ini`.
+/// Built-in 1-click DSP profiles (can also be cycled live with `Alt+Shift+P`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioProfile {
+    Clean,
+    Vocal,
+    Music,
+    Boost,
+}
+
+impl AudioProfile {
+    pub const ALL: [AudioProfile; 4] = [
+        AudioProfile::Clean,
+        AudioProfile::Vocal,
+        AudioProfile::Music,
+        AudioProfile::Boost,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Vocal => "Vocal",
+            Self::Music => "Music",
+            Self::Boost => "Boost",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Clean => Self::Vocal,
+            Self::Vocal => Self::Music,
+            Self::Music => Self::Boost,
+            Self::Boost => Self::Clean,
+        }
+    }
+
+    pub fn apply_to(self, cfg: &mut StereoConfig) {
+        match self {
+            Self::Clean => {
+                cfg.gain_db = 0;
+                cfg.stereo_width = 100;
+                cfg.balance = 0;
+                cfg.swap_lr = false;
+                cfg.haas_ms = 0;
+                cfg.eq_bass_db = 0;
+                cfg.eq_mid_db = 0;
+                cfg.eq_treble_db = 0;
+                cfg.hpf_enabled = false;
+                cfg.gate_db = GATE_OFF_DB;
+                cfg.compressor = false;
+                cfg.hard_clip = false;
+            }
+            Self::Vocal => {
+                cfg.gain_db = 3;
+                cfg.stereo_width = 115;
+                cfg.balance = 0;
+                cfg.haas_ms = 0;
+                cfg.eq_bass_db = 2;
+                cfg.eq_mid_db = 1;
+                cfg.eq_treble_db = 3;
+                cfg.hpf_enabled = true;
+                cfg.gate_db = -42;
+                cfg.compressor = true;
+                cfg.hard_clip = false;
+            }
+            Self::Music => {
+                cfg.gain_db = 0;
+                cfg.stereo_width = 135;
+                cfg.balance = 0;
+                cfg.haas_ms = 0;
+                cfg.eq_bass_db = 3;
+                cfg.eq_mid_db = 0;
+                cfg.eq_treble_db = 2;
+                cfg.hpf_enabled = false;
+                cfg.gate_db = GATE_OFF_DB;
+                cfg.compressor = false;
+                cfg.hard_clip = false;
+            }
+            Self::Boost => {
+                cfg.gain_db = 18;
+                cfg.stereo_width = 140;
+                cfg.balance = 0;
+                cfg.haas_ms = 0;
+                cfg.eq_bass_db = 6;
+                cfg.eq_mid_db = 2;
+                cfg.eq_treble_db = 3;
+                cfg.hpf_enabled = false;
+                cfg.gate_db = GATE_OFF_DB;
+                cfg.compressor = true;
+                cfg.hard_clip = true;
+            }
+        }
+    }
+
+    pub fn detect(cfg: &StereoConfig) -> Option<Self> {
+        for p in Self::ALL {
+            let mut probe = cfg.clone();
+            p.apply_to(&mut probe);
+            if probe.gain_db == cfg.gain_db
+                && probe.stereo_width == cfg.stereo_width
+                && probe.balance == cfg.balance
+                && probe.haas_ms == cfg.haas_ms
+                && probe.eq_bass_db == cfg.eq_bass_db
+                && probe.eq_mid_db == cfg.eq_mid_db
+                && probe.eq_treble_db == cfg.eq_treble_db
+                && probe.hpf_enabled == cfg.hpf_enabled
+                && probe.gate_db == cfg.gate_db
+                && probe.compressor == cfg.compressor
+                && probe.hard_clip == cfg.hard_clip
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+/// Runtime audio, DSP & overlay UI settings persisted in `phoenix_stereo.ini`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StereoConfig {
     pub enabled: bool,
     /// Built-in microphone volume boost/cut in dB (-12..=+30, default 0 dB).
     pub gain_db: i16,
+    /// Remembered gain level for the global `Alt+Shift+B` boost hotkey (default +12 dB).
+    pub boost_hotkey_db: i16,
+    /// Mid/Side stereo width in percent (0 = mono, 100 = normal, 200 = extra wide).
+    pub stereo_width: u16,
+    /// L/R pan balance (-100 = full left, 0 = center, +100 = full right).
+    pub balance: i16,
+    /// Swap left and right audio channels.
+    pub swap_lr: bool,
+    /// Haas mono-to-stereo delay in milliseconds (0 = off, 1..=20 ms).
+    pub haas_ms: u8,
+    /// 3-band EQ low shelf (120 Hz) in dB (-12..=+12).
+    pub eq_bass_db: i8,
+    /// 3-band EQ peaking mid (1200 Hz) in dB (-12..=+12).
+    pub eq_mid_db: i8,
+    /// 3-band EQ high shelf (6000 Hz) in dB (-12..=+12).
+    pub eq_treble_db: i8,
+    /// 80 Hz 2nd-order Butterworth high-pass filter (removes mic rumble).
+    pub hpf_enabled: bool,
+    /// Noise gate threshold in dBFS (-60 = off, -55..=-15 dB active).
+    pub gate_db: i16,
+    /// Smooth 3:1 voice compressor before final gain/limiter stage.
+    pub compressor: bool,
+    /// Limiter mode: false = smooth soft tanh limiter, true = hard-clip overdrive.
+    pub hard_clip: bool,
     /// Force Constant Bitrate (`OPUS_SET_VBR = 0`).
     pub cbr: bool,
     /// Force CELT-only mode (`OPUS_SET_FORCE_MODE = 1002`).
@@ -683,6 +889,18 @@ impl Default for StereoConfig {
         Self {
             enabled: true,
             gain_db: 0,
+            boost_hotkey_db: 12,
+            stereo_width: 100,
+            balance: 0,
+            swap_lr: false,
+            haas_ms: 0,
+            eq_bass_db: 0,
+            eq_mid_db: 0,
+            eq_treble_db: 0,
+            hpf_enabled: false,
+            gate_db: GATE_OFF_DB,
+            compressor: false,
+            hard_clip: false,
             cbr: true,
             force_celt: true,
             music_signal: true,
@@ -707,6 +925,18 @@ impl StereoConfig {
              # Opus bitrate is fixed at 510000 bps (510 kbps)\n\
              enabled={}\n\
              gain_db={}\n\
+             boost_hotkey_db={}\n\
+             stereo_width={}\n\
+             balance={}\n\
+             swap_lr={}\n\
+             haas_ms={}\n\
+             eq_bass_db={}\n\
+             eq_mid_db={}\n\
+             eq_treble_db={}\n\
+             hpf_enabled={}\n\
+             gate_db={}\n\
+             compressor={}\n\
+             hard_clip={}\n\
              cbr={}\n\
              force_celt={}\n\
              music_signal={}\n\
@@ -722,6 +952,18 @@ impl StereoConfig {
              verbose_stats={}\n",
             self.enabled,
             self.gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB),
+            self.boost_hotkey_db.clamp(1, MAX_GAIN_DB),
+            self.stereo_width.min(200),
+            self.balance.clamp(-100, 100),
+            self.swap_lr,
+            self.haas_ms.min(MAX_HAAS_MS),
+            self.eq_bass_db.clamp(MIN_EQ_DB, MAX_EQ_DB),
+            self.eq_mid_db.clamp(MIN_EQ_DB, MAX_EQ_DB),
+            self.eq_treble_db.clamp(MIN_EQ_DB, MAX_EQ_DB),
+            self.hpf_enabled,
+            self.gate_db.clamp(GATE_OFF_DB, MAX_GATE_DB),
+            self.compressor,
+            self.hard_clip,
             self.cbr,
             self.force_celt,
             self.music_signal,
@@ -756,6 +998,50 @@ impl StereoConfig {
                             cfg.gain_db = n.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
                         }
                     }
+                    "boost_hotkey_db" => {
+                        if let Ok(n) = val.parse::<i16>() {
+                            cfg.boost_hotkey_db = n.clamp(1, MAX_GAIN_DB);
+                        }
+                    }
+                    "stereo_width" => {
+                        if let Ok(n) = val.parse::<u16>() {
+                            cfg.stereo_width = n.min(200);
+                        }
+                    }
+                    "balance" => {
+                        if let Ok(n) = val.parse::<i16>() {
+                            cfg.balance = n.clamp(-100, 100);
+                        }
+                    }
+                    "swap_lr" => cfg.swap_lr = as_bool,
+                    "haas_ms" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.haas_ms = n.min(MAX_HAAS_MS);
+                        }
+                    }
+                    "eq_bass_db" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.eq_bass_db = n.clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        }
+                    }
+                    "eq_mid_db" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.eq_mid_db = n.clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        }
+                    }
+                    "eq_treble_db" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.eq_treble_db = n.clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        }
+                    }
+                    "hpf_enabled" => cfg.hpf_enabled = as_bool,
+                    "gate_db" => {
+                        if let Ok(n) = val.parse::<i16>() {
+                            cfg.gate_db = n.clamp(GATE_OFF_DB, MAX_GATE_DB);
+                        }
+                    }
+                    "compressor" => cfg.compressor = as_bool,
+                    "hard_clip" => cfg.hard_clip = as_bool,
                     "cbr" => cfg.cbr = as_bool,
                     "force_celt" => cfg.force_celt = as_bool,
                     "music_signal" => cfg.music_signal = as_bool,
@@ -950,6 +1236,18 @@ mod tests {
         let cfg = StereoConfig {
             enabled: true,
             gain_db: 12,
+            boost_hotkey_db: 18,
+            stereo_width: 145,
+            balance: -25,
+            swap_lr: true,
+            haas_ms: 8,
+            eq_bass_db: 4,
+            eq_mid_db: -2,
+            eq_treble_db: 3,
+            hpf_enabled: true,
+            gate_db: -42,
+            compressor: true,
+            hard_clip: true,
             cbr: false,
             force_celt: true,
             music_signal: false,
@@ -966,6 +1264,10 @@ mod tests {
         };
         let parsed = StereoConfig::from_ini(&cfg.to_ini());
         assert_eq!(parsed, cfg);
+
+        let mut prof_cfg = StereoConfig::default();
+        AudioProfile::Vocal.apply_to(&mut prof_cfg);
+        assert_eq!(AudioProfile::detect(&prof_cfg), Some(AudioProfile::Vocal));
     }
 
     #[test]

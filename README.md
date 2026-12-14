@@ -18,9 +18,9 @@ Discord Project Phoenix (and Discord Electron) downmixes microphone capture to m
 
 ### What it does
 - **True 2-channel stereo at 510 kbps** — locks Opus to 510k CBR, CELT-only, 20 kHz fullband, music signal, complexity 10, 24-bit input, and DTX off.
-- **Built-in dB booster (`-12 dB` to `+30 dB`)** — real-time click-free volume boost with smooth ramping, soft peak limiting, and live `LIMIT` indicator.
-- **Built-in UI** — Per-monitor DPI aware Tokyo Night overlay with live L/R peak-hold meters, mouse-wheel gain control, live hook status, and [GitHub release](https://github.com/99f9/PhoenixStereo/releases) update notifications.
-- **Auto run, no console** — installs to `%LocalAppData%\PhoenixStereo` and starts silently with Windows.
+- **Real-time DSP suite** — built-in dB booster (`-12` to `+30 dB`), Soft Limiter / Hard Clip overdrive, Stereo Width (`0–200%`), Balance, Swap L/R, Haas mono-to-stereo widener, 3-Band EQ, 80 Hz HPF, Noise Gate, and 3:1 Voice Compressor.
+- **Tokyo Night 3-tab overlay** — `Main` / `DSP` / `Codec` tabs, 4 named profiles (`Clean`, `Vocal`, `Music`, `Boost`), live L/R peak meters, live bitrate & L/R phase correlation meter, and automatic Windows WASAPI mono/44.1 kHz warning (1-click opens `mmsys.cpl`).
+- **Global hotkeys & 1-click auto-update** — works in-game (`Alt+Shift+S/T/B/P`), auto-starts silently with Windows, and downloads/installs [GitHub releases](https://github.com/99f9/PhoenixStereo/releases) directly from the overlay.
 
 > **Tested on:** **Official Discord Phoenix 2.0** (`2.0.35785.0` Stable & `2.0.35742.0` Canary, Windows x64 — Stable / PTB / Canary supported) and **Legacy Beta `0.1.0.2208`** (alongside **[sunbird.tools](https://sunbird.tools)**). Hooks resolve structurally in `discord_media_core.dll` (or `Discord.exe` on legacy builds), so newer builds can be checked anytime with `phoenix-stereo.exe --verify`.
 
@@ -78,12 +78,15 @@ Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the b
 
 | Control | What it does |
 |---|---|
-| **Gain buttons / slider** | Boost or cut mic volume (`-12` to `+30 dB`) live with smooth ramping |
-| **Mouse wheel on Volume card** | Fine-tune boost (`±1 dB`, hold `Shift` for `±3 dB`) |
-| **Double-click slider** | Reset gain back to `0 dB` |
-| **Opus & DSP toggles** | Apply immediately *(toggling Master Stereo requires rejoining VC)* |
-| **Right-click pill** or **`×`** | Hide the overlay |
+| **Tabs (`Main` / `DSP` / `Codec`)** | Switch between Profiles & Boost, Spatial/EQ/Gate DSP, and Opus/Setup tools |
+| **Profiles (`Clean` / `Vocal` / `Music` / `Boost`)** | 1-click DSP presets |
+| **Sliders (drag / wheel / double-click)** | Adjust Gain, Width, Balance, and 3-Band EQ live; double-click resets |
+| **Win Mic status strip** | Warns if Windows mic is Mono or not 48 kHz; click to open Sound Settings |
 | **`Alt + Shift + S`** | Show or hide the overlay anytime |
+| **`Alt + Shift + T`** | Toggle Stereo ON / OFF |
+| **`Alt + Shift + B`** | Toggle Gain Boost (`0 dB` ↔ saved boost) |
+| **`Alt + Shift + P`** | Cycle audio profile (`Clean` → `Vocal` → `Music` → `Boost`) |
+| **Right-click pill** or **`×`** | Hide the overlay |
 
 ---
 

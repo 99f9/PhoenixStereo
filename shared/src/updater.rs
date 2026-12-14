@@ -4,6 +4,8 @@
 //! (with redirect fallback on `github.com/.../releases/latest` if API rate-limited).
 
 use core::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_OWNER: &str = "99f9";
@@ -43,6 +45,8 @@ pub struct UpdateInfo {
     pub message: Option<String>,
     /// Release importance extracted from `{critical}` / `{recommended}` / `{hotfix}`.
     pub importance: UpdateImportance,
+    /// Direct `.zip` asset download URL for 1-click in-app auto-update.
+    pub zip_download_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,10 +207,32 @@ pub fn extract_release_importance(body: &str) -> UpdateImportance {
     UpdateImportance::Recommended
 }
 
-/// Parses `(tag_name, html_url, optional_bracketed_message, importance)` from a GitHub `/releases/latest` JSON response.
+/// Extracts the first `.zip` asset `browser_download_url` from a GitHub release JSON response.
+pub fn extract_zip_asset_url(json: &str) -> Option<String> {
+    let needle = "\"browser_download_url\"";
+    let mut from = 0usize;
+    while let Some(rel) = json[from..].find(needle) {
+        let after = from + rel + needle.len();
+        if let Some(url) = extract_json_string(&json[from + rel..], "browser_download_url") {
+            if url.starts_with("https://") && url.to_ascii_lowercase().ends_with(".zip") {
+                return Some(url);
+            }
+        }
+        from = after;
+    }
+    None
+}
+
+/// Parses `(tag_name, html_url, optional_bracketed_message, importance, zip_download_url)` from a GitHub `/releases/latest` JSON response.
 pub fn parse_github_release_json(
     json: &str,
-) -> Option<(String, String, Option<String>, UpdateImportance)> {
+) -> Option<(
+    String,
+    String,
+    Option<String>,
+    UpdateImportance,
+    Option<String>,
+)> {
     let tag = extract_json_string(json, "tag_name")?;
     if tag.trim().is_empty() {
         return None;
@@ -220,7 +246,8 @@ pub fn parse_github_release_json(
         .as_deref()
         .map(extract_release_importance)
         .unwrap_or(UpdateImportance::Recommended);
-    Some((tag, url, message, importance))
+    let zip_url = extract_zip_asset_url(json);
+    Some((tag, url, message, importance, zip_url))
 }
 
 /// Extracts the release tag from a `https://github.com/<owner>/<repo>/releases/tag/<TAG>` URL.
@@ -536,10 +563,10 @@ pub fn check_for_update_against(current: &str) -> UpdateCheckResult {
     let api_path = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
     let headers = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
 
-    let (tag, url, message, importance) =
+    let (tag, url, message, importance, zip_download_url) =
         match https_get("api.github.com", &api_path, Some(headers), true, true) {
             Ok(resp) if resp.status == 200 => match parse_github_release_json(&resp.body) {
-                Some(quad) => quad,
+                Some(five) => five,
                 None => return UpdateCheckResult::Error("unexpected GitHub release JSON".to_string()),
             },
             Ok(resp) if resp.status == 404 => return UpdateCheckResult::NoReleaseYet,
@@ -550,7 +577,11 @@ pub fn check_for_update_against(current: &str) -> UpdateCheckResult {
                     Ok(resp) if (300..400).contains(&resp.status) => {
                         if let Some(loc) = resp.location {
                             if let Some(tag) = parse_tag_from_redirect_url(&loc) {
-                                (tag, loc, None, UpdateImportance::Recommended)
+                                let ft = format_tag(&tag);
+                                let guess_zip = format!(
+                                    "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{ft}/PhoenixStereo-{ft}-win64.zip"
+                                );
+                                (tag, loc, None, UpdateImportance::Recommended, Some(guess_zip))
                             } else {
                                 return UpdateCheckResult::NoReleaseYet;
                             }
@@ -571,12 +602,19 @@ pub fn check_for_update_against(current: &str) -> UpdateCheckResult {
         };
 
     if is_newer_version(current, &tag) {
+        let latest_version = format_tag(&tag);
+        let zip_url = zip_download_url.or_else(|| {
+            Some(format!(
+                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{latest_version}/PhoenixStereo-{latest_version}-win64.zip"
+            ))
+        });
         UpdateCheckResult::UpdateAvailable(UpdateInfo {
             current_version: format_tag(current),
-            latest_version: format_tag(&tag),
+            latest_version,
             release_url: url,
             message,
             importance,
+            zip_download_url: zip_url,
         })
     } else {
         UpdateCheckResult::UpToDate
@@ -587,6 +625,329 @@ pub fn check_for_update_against(current: &str) -> UpdateCheckResult {
 #[cfg(windows)]
 pub fn check_for_update() -> UpdateCheckResult {
     check_for_update_against(APP_VERSION)
+}
+
+// ---------------------------------------------------------------------------
+// 1-Click In-App Auto-Updater (Download, Stage & Apply)
+// ---------------------------------------------------------------------------
+
+/// Splits an `https://host/path` URL into `(host, path)`.
+pub fn split_https_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some((host, path))
+    }
+}
+
+#[cfg(windows)]
+fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use winhttp::*;
+
+    let mut cur_url = initial_url.to_string();
+    for _ in 0..6 {
+        let (host, path) = split_https_url(&cur_url)
+            .ok_or_else(|| format!("Invalid HTTPS URL: {cur_url}"))?;
+
+        let agent = wide_z(&format!("PhoenixStereo/{APP_VERSION}"));
+        let mut session = unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+            )
+        };
+        if session.is_null() {
+            session = unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                )
+            };
+        }
+        if session.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        unsafe { WinHttpSetTimeouts(session, 5000, 8000, 10000, 30000) };
+
+        let host_w = wide_z(host);
+        let conn =
+            unsafe { WinHttpConnect(session, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0) };
+        if conn.is_null() {
+            unsafe { WinHttpCloseHandle(session) };
+            return Err(format!("WinHttpConnect({host}) failed"));
+        }
+
+        let verb = wide_z("GET");
+        let path_w = wide_z(path);
+        let req = unsafe {
+            WinHttpOpenRequest(
+                conn,
+                verb.as_ptr(),
+                path_w.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if req.is_null() {
+            unsafe {
+                WinHttpCloseHandle(conn);
+                WinHttpCloseHandle(session);
+            }
+            return Err("WinHttpOpenRequest failed".into());
+        }
+
+        let flag = WINHTTP_DISABLE_REDIRECTS;
+        unsafe {
+            WinHttpSetOption(
+                req,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&flag as *const DWORD) as *const c_void,
+                core::mem::size_of::<DWORD>() as DWORD,
+            );
+        }
+
+        let sent = unsafe {
+            WinHttpSendRequest(
+                req,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        if sent == FALSE || unsafe { WinHttpReceiveResponse(req, core::ptr::null_mut()) } == FALSE {
+            unsafe {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(conn);
+                WinHttpCloseHandle(session);
+            }
+            return Err("Network download failed".into());
+        }
+
+        let mut status: DWORD = 0;
+        let mut status_len = core::mem::size_of::<DWORD>() as DWORD;
+        unsafe {
+            WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                core::ptr::null(),
+                (&mut status as *mut DWORD) as *mut c_void,
+                &mut status_len,
+                core::ptr::null_mut(),
+            );
+        }
+
+        if (300..400).contains(&status) {
+            let mut loc_buf = [0u16; 2048];
+            let mut loc_bytes = (loc_buf.len() * 2) as DWORD;
+            let ok = unsafe {
+                WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_LOCATION,
+                    core::ptr::null(),
+                    loc_buf.as_mut_ptr() as *mut c_void,
+                    &mut loc_bytes,
+                    core::ptr::null_mut(),
+                )
+            };
+            unsafe {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(conn);
+                WinHttpCloseHandle(session);
+            }
+            if ok != FALSE && loc_bytes > 0 {
+                let chars = (loc_bytes as usize) / 2;
+                cur_url = String::from_utf16_lossy(&loc_buf[..chars.min(loc_buf.len())])
+                    .trim_end_matches('\0')
+                    .to_string();
+                continue;
+            }
+            return Err("Redirect missing Location header".into());
+        }
+
+        if status != 200 {
+            unsafe {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(conn);
+                WinHttpCloseHandle(session);
+            }
+            return Err(format!("Download returned HTTP {status}"));
+        }
+
+        let mut out = Vec::new();
+        while out.len() < max_bytes {
+            let mut avail: DWORD = 0;
+            if unsafe { WinHttpQueryDataAvailable(req, &mut avail) } == FALSE || avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(64 * 1024).min(max_bytes - out.len());
+            let mut chunk = vec![0u8; to_read];
+            let mut read_n: DWORD = 0;
+            if unsafe {
+                WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    to_read as DWORD,
+                    &mut read_n,
+                )
+            } == FALSE
+                || read_n == 0
+            {
+                break;
+            }
+            out.extend_from_slice(&chunk[..read_n as usize]);
+        }
+
+        unsafe {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+        }
+        return Ok(out);
+    }
+
+    Err("Too many HTTPS redirects".into())
+}
+
+fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+            {
+                return Some(p);
+            }
+        } else if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, filename) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Returns the staged version tag if `pending_update\` contains a ready update payload.
+pub fn staged_update_version(install_dir: &Path) -> Option<String> {
+    let pdir = install_dir.join("pending_update");
+    if !pdir.join("phoenix-stereo.exe").exists() || !pdir.join("phoenix_stereo_hook.dll").exists() {
+        return None;
+    }
+    fs::read_to_string(pdir.join("version.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Downloads and stages a release zip into `<install_dir>\pending_update\`.
+#[cfg(windows)]
+pub fn download_and_stage_update(
+    zip_url: &str,
+    latest_version: &str,
+    install_dir: &Path,
+) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let bytes = https_download_bytes(zip_url, 32 * 1024 * 1024)?;
+    if bytes.len() < 4 || &bytes[0..2] != b"PK" {
+        return Err("Downloaded file is not a valid ZIP archive".into());
+    }
+
+    let pdir = install_dir.join("pending_update");
+    let extract_dir = pdir.join("extracted");
+    let _ = fs::remove_dir_all(&pdir);
+    fs::create_dir_all(&extract_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+
+    let zip_path = pdir.join("release.zip");
+    fs::write(&zip_path, &bytes).map_err(|e| format!("Failed writing release zip: {e}"))?;
+
+    let ps_cmd = format!(
+        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+        zip_path.display().to_string().replace('\'', "''"),
+        extract_dir.display().to_string().replace('\'', "''"),
+    );
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Failed launching PowerShell Expand-Archive: {e}"))?;
+    if !status.success() {
+        return Err("Expand-Archive failed".into());
+    }
+
+    let exe_src = find_file_recursive(&extract_dir, "phoenix-stereo.exe")
+        .ok_or_else(|| "Release zip missing phoenix-stereo.exe".to_string())?;
+    let dll_src = find_file_recursive(&extract_dir, "phoenix_stereo_hook.dll")
+        .ok_or_else(|| "Release zip missing phoenix_stereo_hook.dll".to_string())?;
+
+    fs::copy(&exe_src, pdir.join("phoenix-stereo.exe"))
+        .map_err(|e| format!("Stage copy exe failed: {e}"))?;
+    fs::copy(&dll_src, pdir.join("phoenix_stereo_hook.dll"))
+        .map_err(|e| format!("Stage copy dll failed: {e}"))?;
+    let _ = fs::write(pdir.join("version.txt"), format_tag(latest_version));
+    let _ = fs::remove_dir_all(&extract_dir);
+    let _ = fs::remove_file(&zip_path);
+
+    Ok(pdir)
+}
+
+/// Spawns a detached hidden PowerShell helper that stops the old watcher, swaps staged
+/// binaries into `<install_dir>` (preserving `phoenix_stereo.ini`), and relaunches `phoenix-stereo.exe`.
+#[cfg(windows)]
+pub fn launch_staged_update_installer(install_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let pdir = install_dir.join("pending_update");
+    if !pdir.join("phoenix-stereo.exe").exists() || !pdir.join("phoenix_stereo_hook.dll").exists() {
+        return Err("No staged update found".into());
+    }
+
+    let dir_s = install_dir.display().to_string().replace('\'', "''");
+    let pdir_s = pdir.display().to_string().replace('\'', "''");
+    let script = format!(
+        "Start-Sleep -Milliseconds 600; \
+         Get-Process -Name 'phoenix-stereo' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+         Start-Sleep -Milliseconds 400; \
+         Copy-Item -LiteralPath '{pdir_s}\\phoenix-stereo.exe' -Destination '{dir_s}\\phoenix-stereo.exe' -Force -ErrorAction SilentlyContinue; \
+         $dllDst = '{dir_s}\\phoenix_stereo_hook.dll'; \
+         $dllOld = '{dir_s}\\phoenix_stereo_hook.dll.old'; \
+         if (Test-Path $dllOld) {{ Remove-Item -LiteralPath $dllOld -Force -ErrorAction SilentlyContinue }}; \
+         try {{ Move-Item -LiteralPath $dllDst -Destination $dllOld -Force -ErrorAction Stop }} catch {{}}; \
+         Copy-Item -LiteralPath '{pdir_s}\\phoenix_stereo_hook.dll' -Destination $dllDst -Force -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath '{pdir_s}' -Recurse -Force -ErrorAction SilentlyContinue; \
+         Start-Process -FilePath '{dir_s}\\phoenix-stereo.exe' -WorkingDirectory '{dir_s}'"
+    );
+
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("Failed launching update swapper: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -608,22 +969,29 @@ mod tests {
     fn github_json_parsing() {
         let sample = r#"{
             "url": "https://api.github.com/repos/99f9/PhoenixStereo/releases/123",
-            "html_url": "https://github.com/99f9/PhoenixStereo/releases/tag/v1.2.0",
-            "tag_name": "v1.2.0",
-            "name": "Phoenix Stereo v1.2.0",
-            "body": "{critical}\r\n[Discord Phoenix 2.0 + smoother audio boost!]\r\n\r\n- [x] Fixed Canary\r\n- See [docs](https://github.com/99f9/PhoenixStereo)"
+            "html_url": "https://github.com/99f9/PhoenixStereo/releases/tag/v1.3.0",
+            "tag_name": "v1.3.0",
+            "name": "Phoenix Stereo v1.3.0",
+            "body": "{critical}\r\n[Discord Phoenix 2.0 + DSP suite & auto-updater!]\r\n\r\n- [x] Fixed Canary\r\n- See [docs](https://github.com/99f9/PhoenixStereo)",
+            "assets": [
+                { "browser_download_url": "https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/PhoenixStereo-v1.3.0-win64.zip" }
+            ]
         }"#;
-        let (tag, url, msg, importance) = parse_github_release_json(sample).unwrap();
-        assert_eq!(tag, "v1.2.0");
+        let (tag, url, msg, importance, zip_url) = parse_github_release_json(sample).unwrap();
+        assert_eq!(tag, "v1.3.0");
         assert_eq!(
             url,
-            "https://github.com/99f9/PhoenixStereo/releases/tag/v1.2.0"
+            "https://github.com/99f9/PhoenixStereo/releases/tag/v1.3.0"
         );
         assert_eq!(
             msg.as_deref(),
-            Some("Discord Phoenix 2.0 + smoother audio boost!")
+            Some("Discord Phoenix 2.0 + DSP suite & auto-updater!")
         );
         assert_eq!(importance, UpdateImportance::Critical);
+        assert_eq!(
+            zip_url.as_deref(),
+            Some("https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/PhoenixStereo-v1.3.0-win64.zip")
+        );
     }
 
     #[test]
