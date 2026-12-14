@@ -288,6 +288,11 @@ mod winhttp {
     pub const WINHTTP_OPTION_DISABLE_FEATURE: DWORD = 63;
     pub const WINHTTP_DISABLE_REDIRECTS: DWORD = 0x0000_0002;
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetLastError() -> DWORD;
+    }
+
     #[link(name = "winhttp")]
     unsafe extern "system" {
         pub fn WinHttpOpen(
@@ -650,7 +655,7 @@ fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, 
     use winhttp::*;
 
     let mut cur_url = initial_url.to_string();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let (host, path) = split_https_url(&cur_url)
             .ok_or_else(|| format!("Invalid HTTPS URL: {cur_url}"))?;
 
@@ -676,16 +681,18 @@ fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, 
             };
         }
         if session.is_null() {
-            return Err("WinHttpOpen failed".into());
+            let err = unsafe { GetLastError() };
+            return Err(format!("WinHttpOpen failed (err={err})"));
         }
-        unsafe { WinHttpSetTimeouts(session, 5000, 8000, 10000, 30000) };
+        unsafe { WinHttpSetTimeouts(session, 5000, 10000, 15000, 45000) };
 
         let host_w = wide_z(host);
         let conn =
             unsafe { WinHttpConnect(session, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0) };
         if conn.is_null() {
+            let err = unsafe { GetLastError() };
             unsafe { WinHttpCloseHandle(session) };
-            return Err(format!("WinHttpConnect({host}) failed"));
+            return Err(format!("WinHttpConnect({host}) failed (err={err})"));
         }
 
         let verb = wide_z("GET");
@@ -702,11 +709,12 @@ fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, 
             )
         };
         if req.is_null() {
+            let err = unsafe { GetLastError() };
             unsafe {
                 WinHttpCloseHandle(conn);
                 WinHttpCloseHandle(session);
             }
-            return Err("WinHttpOpenRequest failed".into());
+            return Err(format!("WinHttpOpenRequest failed (err={err})"));
         }
 
         let flag = WINHTTP_DISABLE_REDIRECTS;
@@ -731,12 +739,13 @@ fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, 
             )
         };
         if sent == FALSE || unsafe { WinHttpReceiveResponse(req, core::ptr::null_mut()) } == FALSE {
+            let err = unsafe { GetLastError() };
             unsafe {
                 WinHttpCloseHandle(req);
                 WinHttpCloseHandle(conn);
                 WinHttpCloseHandle(session);
             }
-            return Err("Network download failed".into());
+            return Err(format!("Network download failed (WinHTTP err={err})"));
         }
 
         let mut status: DWORD = 0;
@@ -753,7 +762,7 @@ fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, 
         }
 
         if (300..400).contains(&status) {
-            let mut loc_buf = [0u16; 2048];
+            let mut loc_buf = vec![0u16; 4096];
             let mut loc_bytes = (loc_buf.len() * 2) as DWORD;
             let ok = unsafe {
                 WinHttpQueryHeaders(
@@ -772,9 +781,15 @@ fn https_download_bytes(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, 
             }
             if ok != FALSE && loc_bytes > 0 {
                 let chars = (loc_bytes as usize) / 2;
-                cur_url = String::from_utf16_lossy(&loc_buf[..chars.min(loc_buf.len())])
+                let loc = String::from_utf16_lossy(&loc_buf[..chars.min(loc_buf.len())])
                     .trim_end_matches('\0')
+                    .trim()
                     .to_string();
+                if loc.starts_with('/') {
+                    cur_url = format!("https://{host}{loc}");
+                } else {
+                    cur_url = loc;
+                }
                 continue;
             }
             return Err("Redirect missing Location header".into());
@@ -844,6 +859,37 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
+fn has_pe_header(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    use std::io::Read;
+    f.read_exact(&mut magic).is_ok() && &magic == b"MZ"
+}
+
+/// Removes unlocked `phoenix_stereo_hook.dll.old*` and `phoenix-stereo.exe.old*` backups.
+pub fn cleanup_old_backups(install_dir: &Path) {
+    let Ok(entries) = fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("phoenix_stereo_hook.dll.old")
+            || lower.starts_with("phoenix-stereo.exe.old")
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 /// Returns the staged version tag if `pending_update\` contains a ready update payload.
 pub fn staged_update_version(install_dir: &Path) -> Option<String> {
     let pdir = install_dir.join("pending_update");
@@ -881,18 +927,39 @@ pub fn download_and_stage_update(
     let zip_path = pdir.join("release.zip");
     fs::write(&zip_path, &bytes).map_err(|e| format!("Failed writing release zip: {e}"))?;
 
+    let zip_s = zip_path.display().to_string().replace('\'', "''");
+    let ext_s = extract_dir.display().to_string().replace('\'', "''");
     let ps_cmd = format!(
-        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-        zip_path.display().to_string().replace('\'', "''"),
-        extract_dir.display().to_string().replace('\'', "''"),
+        "$ErrorActionPreference='Stop'; \
+         try {{ \
+           Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+           [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{ext_s}') \
+         }} catch {{ \
+           Expand-Archive -LiteralPath '{zip_s}' -DestinationPath '{ext_s}' -Force \
+         }}"
     );
-    let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps_cmd,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed launching PowerShell Expand-Archive: {e}"))?;
-    if !status.success() {
-        return Err("Expand-Archive failed".into());
+        .output()
+        .map_err(|e| format!("Failed launching PowerShell extractor: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit {}", output.status)
+        } else {
+            stderr.lines().next().unwrap_or("extract error").to_string()
+        };
+        return Err(format!("ZIP extraction failed: {detail}"));
     }
 
     let exe_src = find_file_recursive(&extract_dir, "phoenix-stereo.exe")
@@ -900,54 +967,191 @@ pub fn download_and_stage_update(
     let dll_src = find_file_recursive(&extract_dir, "phoenix_stereo_hook.dll")
         .ok_or_else(|| "Release zip missing phoenix_stereo_hook.dll".to_string())?;
 
+    if !has_pe_header(&exe_src) || !has_pe_header(&dll_src) {
+        return Err("Extracted release binaries are corrupted (invalid PE header)".into());
+    }
+
     fs::copy(&exe_src, pdir.join("phoenix-stereo.exe"))
         .map_err(|e| format!("Stage copy exe failed: {e}"))?;
     fs::copy(&dll_src, pdir.join("phoenix_stereo_hook.dll"))
         .map_err(|e| format!("Stage copy dll failed: {e}"))?;
-    let _ = fs::write(pdir.join("version.txt"), format_tag(latest_version));
+    // Optionally stage helper scripts if bundled in the release zip
+    for extra in ["update.ps1", "update.bat"] {
+        if let Some(src) = find_file_recursive(&extract_dir, extra) {
+            let _ = fs::copy(&src, pdir.join(extra));
+        }
+    }
+    fs::write(pdir.join("version.txt"), format_tag(latest_version))
+        .map_err(|e| format!("Failed writing version.txt: {e}"))?;
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_file(&zip_path);
 
     Ok(pdir)
 }
 
-/// Spawns a detached hidden PowerShell helper that stops the old watcher, swaps staged
-/// binaries into `<install_dir>` (preserving `phoenix_stereo.ini`), and relaunches `phoenix-stereo.exe`.
+/// Atomically replaces a potentially running/loaded Windows PE binary by renaming the
+/// existing file to a unique `.old.<ts>` backup before copying the new binary into place.
+fn replace_binary_safely(src: &Path, dst: &Path, unique_id: u128) -> Result<u64, String> {
+    let expected_len = fs::metadata(src)
+        .map_err(|e| format!("Missing staged file {}: {e}", src.display()))?
+        .len();
+    if expected_len == 0 || !has_pe_header(src) {
+        return Err(format!("Invalid staged PE binary: {}", src.display()));
+    }
+
+    let mut moved_backup: Option<PathBuf> = None;
+    if dst.exists() {
+        let file_name = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("binary");
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let mut candidate = parent.join(format!("{file_name}.old.{unique_id}"));
+        let mut attempt = 0u32;
+        while candidate.exists() && attempt < 32 {
+            attempt += 1;
+            candidate = parent.join(format!("{file_name}.old.{unique_id}_{attempt}"));
+        }
+        fs::rename(dst, &candidate).map_err(|e| {
+            format!(
+                "Cannot move locked {} (try update.bat as Admin): {e}",
+                file_name
+            )
+        })?;
+        moved_backup = Some(candidate);
+    }
+
+    match fs::copy(src, dst) {
+        Ok(copied) if copied == expected_len => Ok(copied),
+        Ok(copied) => {
+            let _ = fs::remove_file(dst);
+            if let Some(bak) = moved_backup {
+                let _ = fs::rename(&bak, dst);
+            }
+            Err(format!(
+                "Incomplete copy for {} ({copied}/{expected_len} bytes)",
+                dst.display()
+            ))
+        }
+        Err(e) => {
+            if let Some(bak) = moved_backup {
+                let _ = fs::rename(&bak, dst);
+            }
+            Err(format!("Failed writing {}: {e}", dst.display()))
+        }
+    }
+}
+
+/// Outcome of applying a staged 1-click update directly in pure Rust.
+#[derive(Clone, Debug)]
+pub struct ApplyUpdateReport {
+    pub version: String,
+    pub exe_bytes: u64,
+    pub dll_bytes: u64,
+    pub watcher_restarted: bool,
+}
+
+/// Applies `<install_dir>\pending_update\` directly in pure Rust (zero PowerShell needed
+/// for file replacement), preserving `phoenix_stereo.ini`.
+///
+/// Works even while `phoenix_stereo_hook.dll` is loaded in one or more Discord instances
+/// and while `phoenix-stereo.exe` is running (even elevated), by renaming active images
+/// to unique `.old.<ts>` names before copying the new binaries and verifying their sizes.
 #[cfg(windows)]
-pub fn launch_staged_update_installer(install_dir: &Path) -> Result<(), String> {
+pub fn apply_staged_update(
+    install_dir: &Path,
+    restart_watcher: bool,
+) -> Result<ApplyUpdateReport, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let pdir = install_dir.join("pending_update");
-    if !pdir.join("phoenix-stereo.exe").exists() || !pdir.join("phoenix_stereo_hook.dll").exists() {
+    let staged_exe = pdir.join("phoenix-stereo.exe");
+    let staged_dll = pdir.join("phoenix_stereo_hook.dll");
+    if !staged_exe.is_file() || !staged_dll.is_file() {
         return Err("No staged update found".into());
     }
 
-    let dir_s = install_dir.display().to_string().replace('\'', "''");
-    let pdir_s = pdir.display().to_string().replace('\'', "''");
-    let script = format!(
-        "Start-Sleep -Milliseconds 600; \
-         Get-Process -Name 'phoenix-stereo' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-         Start-Sleep -Milliseconds 400; \
-         Copy-Item -LiteralPath '{pdir_s}\\phoenix-stereo.exe' -Destination '{dir_s}\\phoenix-stereo.exe' -Force -ErrorAction SilentlyContinue; \
-         $dllDst = '{dir_s}\\phoenix_stereo_hook.dll'; \
-         $dllOld = '{dir_s}\\phoenix_stereo_hook.dll.old'; \
-         if (Test-Path $dllOld) {{ Remove-Item -LiteralPath $dllOld -Force -ErrorAction SilentlyContinue }}; \
-         try {{ Move-Item -LiteralPath $dllDst -Destination $dllOld -Force -ErrorAction Stop }} catch {{}}; \
-         Copy-Item -LiteralPath '{pdir_s}\\phoenix_stereo_hook.dll' -Destination $dllDst -Force -ErrorAction SilentlyContinue; \
-         Remove-Item -LiteralPath '{pdir_s}' -Recurse -Force -ErrorAction SilentlyContinue; \
-         Start-Process -FilePath '{dir_s}\\phoenix-stereo.exe' -WorkingDirectory '{dir_s}'"
-    );
+    let version = fs::read_to_string(pdir.join("version.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "latest".to_string());
 
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("Failed launching update swapper: {e}"))?;
-    Ok(())
+    let unique_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1);
+
+    // 1. Replace hook DLL first (verified size + PE header)
+    let dll_dst = install_dir.join("phoenix_stereo_hook.dll");
+    let dll_bytes = replace_binary_safely(&staged_dll, &dll_dst, unique_id)?;
+
+    // 2. Replace watcher EXE (verified size + PE header)
+    let exe_dst = install_dir.join("phoenix-stereo.exe");
+    let exe_bytes = replace_binary_safely(&staged_exe, &exe_dst, unique_id)?;
+
+    // 3. Best-effort refresh of helper scripts (never touches phoenix_stereo.ini)
+    for extra in ["update.ps1", "update.bat"] {
+        let src = pdir.join(extra);
+        if src.is_file() {
+            let _ = fs::copy(&src, install_dir.join(extra));
+        }
+    }
+
+    // 4. Both core binaries verified on disk -> clean up staging & unlocked old backups
+    let _ = fs::remove_dir_all(&pdir);
+    cleanup_old_backups(install_dir);
+
+    let mut watcher_restarted = false;
+    if restart_watcher {
+        // Ask a running v1.4.2+ watcher to self-restart cleanly (preserving its elevation!)
+        let flag = install_dir.join("restart_watcher.flag");
+        let _ = fs::write(&flag, &version);
+
+        for _ in 0..14 {
+            std::thread::sleep(Duration::from_millis(150));
+            if !flag.exists() {
+                watcher_restarted = true;
+                break;
+            }
+        }
+
+        if !watcher_restarted {
+            // No watcher running, or an older pre-flag watcher is running:
+            // clean up flag, best-effort stop any non-elevated old watcher, and launch the new exe.
+            let _ = fs::remove_file(&flag);
+            let _ = Command::new("taskkill.exe")
+                .args(["/F", "/IM", "phoenix-stereo.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            std::thread::sleep(Duration::from_millis(200));
+            if Command::new(&exe_dst)
+                .current_dir(install_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+            {
+                watcher_restarted = true;
+            }
+        }
+    }
+
+    Ok(ApplyUpdateReport {
+        version,
+        exe_bytes,
+        dll_bytes,
+        watcher_restarted,
+    })
+}
+
+/// Backwards-compatible entry point that applies the staged update and restarts the watcher.
+#[cfg(windows)]
+pub fn launch_staged_update_installer(install_dir: &Path) -> Result<(), String> {
+    apply_staged_update(install_dir, true).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1054,5 +1258,38 @@ mod tests {
             parse_tag_from_redirect_url("https://github.com/99f9/PhoenixStereo/releases"),
             None
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_staged_update_swaps_binaries_and_preserves_ini() {
+        let root = std::env::temp_dir().join(format!(
+            "phoenix_stereo_upd_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let pdir = root.join("pending_update");
+        fs::create_dir_all(&pdir).unwrap();
+
+        fs::write(root.join("phoenix-stereo.exe"), b"MZ_OLD_EXE_1").unwrap();
+        fs::write(root.join("phoenix_stereo_hook.dll"), b"MZ_OLD_DLL_1").unwrap();
+        fs::write(root.join("phoenix_stereo.ini"), b"gain_db=9\n").unwrap();
+        fs::write(pdir.join("phoenix-stereo.exe"), b"MZ_NEW_EXE_V2").unwrap();
+        fs::write(pdir.join("phoenix_stereo_hook.dll"), b"MZ_NEW_DLL_V2_LONGER").unwrap();
+        fs::write(pdir.join("version.txt"), b"v1.4.2").unwrap();
+
+        let report = apply_staged_update(&root, false).unwrap();
+        assert_eq!(report.version, "v1.4.2");
+        assert_eq!(report.exe_bytes, b"MZ_NEW_EXE_V2".len() as u64);
+        assert_eq!(report.dll_bytes, b"MZ_NEW_DLL_V2_LONGER".len() as u64);
+        assert_eq!(fs::read(root.join("phoenix-stereo.exe")).unwrap(), b"MZ_NEW_EXE_V2");
+        assert_eq!(
+            fs::read(root.join("phoenix_stereo_hook.dll")).unwrap(),
+            b"MZ_NEW_DLL_V2_LONGER"
+        );
+        assert_eq!(fs::read(root.join("phoenix_stereo.ini")).unwrap(), b"gain_db=9\n");
+        assert!(!pdir.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

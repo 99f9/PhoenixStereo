@@ -357,6 +357,7 @@ struct UiState {
     last_encoder_epoch: u64,
     last_wasapi: WasapiMicInfo,
     last_upd_msg: String,
+    last_upd_flags: (bool, bool, bool, bool, bool),
     toast_text: String,
     toast_until_tick: u64,
     update_info: Option<UpdateInfo>,
@@ -412,6 +413,7 @@ impl UiState {
             last_encoder_epoch: snap.encoder_epoch,
             last_wasapi: snap.wasapi,
             last_upd_msg: String::new(),
+            last_upd_flags: (false, false, false, false, false),
             toast_text: String::new(),
             toast_until_tick: 0,
             update_info,
@@ -947,8 +949,9 @@ impl UiState {
             self.smooth_corr * 0.8
         };
 
-        let (_, _, _, upd_msg) = crate::update_status_snapshot();
-        let upd_changed = upd_msg != self.last_upd_msg;
+        let (u_chk, u_dl, u_stg, u_inst, u_fail, upd_msg) = crate::update_status_snapshot();
+        let upd_flags = (u_chk, u_dl, u_stg, u_inst, u_fail);
+        let upd_changed = upd_msg != self.last_upd_msg || upd_flags != self.last_upd_flags;
 
         let toast_expired = !self.toast_text.is_empty()
             && unsafe { GetTickCount64() } >= self.toast_until_tick;
@@ -986,6 +989,7 @@ impl UiState {
         self.last_waiting_media = snap.waiting_media;
         self.last_wasapi = snap.wasapi;
         self.last_upd_msg = upd_msg;
+        self.last_upd_flags = upd_flags;
 
         let need_fast = snap.active
             || self.meter_l > 0.0
@@ -1343,7 +1347,7 @@ impl UiState {
         };
         let is_critical = info.importance == UpdateImportance::Critical;
         let accent = if is_critical { COL_ROSE } else { COL_SKY };
-        let (_, downloading, staged, status_msg) = crate::update_status_snapshot();
+        let (_, downloading, staged, installed, failed, status_msg) = crate::update_status_snapshot();
 
         unsafe {
             fill_rect(dc, 0, 0, w, h, COL_BG);
@@ -1678,9 +1682,11 @@ impl UiState {
         let inst_hov = self.hover == HitZone::UpdateInstallBtn;
         let inst_bg = if downloading {
             COL_GOLD
+        } else if installed {
+            COL_LIME
         } else if staged {
             if inst_hov { COL_SKY } else { COL_LIME }
-        } else if is_critical {
+        } else if is_critical || failed {
             if inst_hov { COL_PURPLE } else { COL_ROSE }
         } else if inst_hov {
             COL_PURPLE
@@ -1689,8 +1695,12 @@ impl UiState {
         };
         let inst_lbl = if downloading {
             "Downloading & Installing...".to_string()
+        } else if installed {
+            format!("✓ Installed {} — Restart Discord", info.latest_version)
+        } else if failed {
+            format!("Retry 1-Click Update {}", info.latest_version)
         } else if staged {
-            format!("Apply {} & Restart Watcher", info.latest_version)
+            format!("Install Staged {}", info.latest_version)
         } else {
             format!("1-Click Download & Install {}", info.latest_version)
         };
@@ -1806,8 +1816,12 @@ impl UiState {
                 self.s(304),
                 self.s(426),
                 self.fonts.small,
-                if staged {
+                if installed || staged {
                     COL_LIME
+                } else if failed {
+                    COL_ROSE
+                } else if downloading {
+                    COL_SKY
                 } else if is_critical {
                     COL_GOLD
                 } else {
@@ -3075,7 +3089,7 @@ impl UiState {
         }
 
         // --- Setup & Updates Card (y = 354..468) ---
-        let (checking, _, _, upd_msg) = crate::update_status_snapshot();
+        let (checking, _, _, _, _, upd_msg) = crate::update_status_snapshot();
         unsafe {
             fill_round_rect(
                 dc,

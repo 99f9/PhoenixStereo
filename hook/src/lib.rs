@@ -170,6 +170,8 @@ static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
 static UPDATE_DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static UPDATE_STATUS_MSG: OnceLock<Mutex<String>> = OnceLock::new();
 static UPDATE_STAGED_READY: AtomicBool = AtomicBool::new(false);
+static UPDATE_INSTALLED: AtomicBool = AtomicBool::new(false);
+static UPDATE_FAILED: AtomicBool = AtomicBool::new(false);
 
 // Lock-free tracker of stereo (2-channel) OpusEncoder* pointers so ctl overrides
 // never touch unrelated 1-channel encoders (e.g., voice-message / clip recorders).
@@ -374,15 +376,17 @@ fn set_update_status(msg: impl Into<String>) {
     }
 }
 
-pub(crate) fn update_status_snapshot() -> (bool, bool, bool, String) {
+pub(crate) fn update_status_snapshot() -> (bool, bool, bool, bool, bool, String) {
     let checking = UPDATE_CHECKING.load(Ordering::Acquire);
     let downloading = UPDATE_DOWNLOADING.load(Ordering::Acquire);
     let staged = UPDATE_STAGED_READY.load(Ordering::Acquire);
+    let installed = UPDATE_INSTALLED.load(Ordering::Acquire);
+    let failed = UPDATE_FAILED.load(Ordering::Acquire);
     let msg = UPDATE_STATUS_MSG
         .get()
         .and_then(|m| m.lock().ok().map(|g| g.clone()))
         .unwrap_or_default();
-    (checking, downloading, staged, msg)
+    (checking, downloading, staged, installed, failed, msg)
 }
 
 pub(crate) fn available_update() -> Option<UpdateInfo> {
@@ -418,36 +422,23 @@ pub(crate) fn trigger_update_check_async() {
 }
 
 pub(crate) fn trigger_one_click_update() {
+    if UPDATE_INSTALLED.load(Ordering::Acquire) {
+        set_update_status("Already installed! Restart Discord to load the new version.");
+        return;
+    }
     let Some(info) = available_update() else {
         return;
     };
     let Some(dir) = DLL_DIR.get().cloned() else {
+        UPDATE_FAILED.store(true, Ordering::Release);
         set_update_status("Install directory unknown");
         return;
     };
 
-    // If already staged, launch the swapper immediately!
-    if UPDATE_STAGED_READY.load(Ordering::Acquire)
-        || updater::staged_update_version(&dir).as_deref() == Some(info.latest_version.as_str())
-    {
-        UPDATE_STAGED_READY.store(true, Ordering::Release);
-        match updater::launch_staged_update_installer(&dir) {
-            Ok(()) => {
-                set_update_status("Update applied! Restart Discord to load new version.");
-                log_line("Launched staged update installer (restarting phoenix-stereo watcher).");
-            }
-            Err(e) => {
-                set_update_status(format!("Apply failed: {e}"));
-                log_line(&format!("ERROR launching staged update installer: {e}"));
-            }
-        }
-        return;
-    }
-
     if UPDATE_DOWNLOADING.swap(true, Ordering::AcqRel) {
         return;
     }
-    set_update_status(format!("Downloading {}...", info.latest_version));
+    UPDATE_FAILED.store(false, Ordering::Release);
 
     let zip_url = info.zip_download_url.clone().unwrap_or_else(|| {
         format!(
@@ -459,30 +450,57 @@ pub(crate) fn trigger_one_click_update() {
         )
     });
     let latest_ver = info.latest_version.clone();
+    let already_staged = UPDATE_STAGED_READY.load(Ordering::Acquire)
+        && updater::staged_update_version(&dir).as_deref() == Some(latest_ver.as_str());
+
+    if already_staged {
+        set_update_status(format!("Installing {latest_ver}..."));
+    } else {
+        set_update_status(format!("Downloading {latest_ver}..."));
+    }
 
     std::thread::spawn(move || {
-        match updater::download_and_stage_update(&zip_url, &latest_ver, &dir) {
+        log_line(&format!(
+            "1-click update started: target={latest_ver} dir={} url={zip_url}",
+            dir.display()
+        ));
+
+        let stage_res = if already_staged {
+            Ok(dir.join("pending_update"))
+        } else {
+            updater::download_and_stage_update(&zip_url, &latest_ver, &dir)
+        };
+
+        match stage_res {
             Ok(_) => {
                 UPDATE_STAGED_READY.store(true, Ordering::Release);
+                set_update_status(format!("Installing {latest_ver}..."));
                 log_line(&format!("Staged {latest_ver} into pending_update/"));
-                // Immediately run the swapper so it is truly 1-click!
-                match updater::launch_staged_update_installer(&dir) {
-                    Ok(()) => {
+
+                match updater::apply_staged_update(&dir, true) {
+                    Ok(report) => {
+                        UPDATE_STAGED_READY.store(false, Ordering::Release);
+                        UPDATE_INSTALLED.store(true, Ordering::Release);
+                        UPDATE_FAILED.store(false, Ordering::Release);
                         set_update_status(format!(
                             "Installed {latest_ver}! Restart Discord to finish."
                         ));
                         log_line(&format!(
-                            "1-click update to {latest_ver} applied cleanly."
+                            "1-click update to {} verified on disk (dll={}B, exe={}B, watcher_restarted={}).",
+                            report.version, report.dll_bytes, report.exe_bytes, report.watcher_restarted
                         ));
                     }
                     Err(e) => {
-                        set_update_status(format!("Staged {latest_ver} (apply failed: {e})"));
+                        UPDATE_FAILED.store(true, Ordering::Release);
+                        set_update_status(format!("Install failed: {e}"));
+                        log_line(&format!("ERROR applying staged update {latest_ver}: {e}"));
                     }
                 }
             }
             Err(e) => {
+                UPDATE_FAILED.store(true, Ordering::Release);
                 set_update_status(format!("Download failed: {e}"));
-                log_line(&format!("1-click update failed: {e}"));
+                log_line(&format!("1-click update download/stage failed: {e}"));
             }
         }
         UPDATE_DOWNLOADING.store(false, Ordering::Release);

@@ -14,6 +14,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -134,7 +135,7 @@ fn print_help() {
            --silent            Force silent background mode (no console output)\n\
            --once              Attach to currently running target process(es) and exit\n\
            --launch <PATH>     Launch Discord Phoenix from <PATH> and attach automatically\n\
-           --verify <PATH>     Offline dry-run: verify all 9 hooks against Discord.exe / discord_media_core.dll\n\
+           --verify <PATH>     Offline dry-run: verify all 10 hooks against Discord.exe / discord_media_core.dll\n\
            --check-update      Check GitHub (99f9/PhoenixStereo) for a newer release\n\n\
          AUDIO OPTIONS:\n\
            --gain <dB>         Built-in mic volume boost/cut in dB (-12..=+30, default: 0)\n\
@@ -743,15 +744,19 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Clean up previous DLL backup after a 1-click in-app update, and auto-apply any
-    // pending staged update before attaching to Discord Phoenix.
-    let old_dll = exe_dir.join("phoenix_stereo_hook.dll.old");
-    if old_dll.exists() {
-        let _ = fs::remove_file(&old_dll);
-    }
+    // Clean up previous DLL/EXE backups after a 1-click in-app update, and auto-apply any
+    // pending staged update directly in pure Rust before attaching to Discord Phoenix.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    updater::cleanup_old_backups(&exe_dir);
     if updater::staged_update_version(&exe_dir).is_some()
-        && updater::launch_staged_update_installer(&exe_dir).is_ok()
+        && updater::apply_staged_update(&exe_dir, false).is_ok()
     {
+        let mut cmd = Command::new(exe_dir.join("phoenix-stereo.exe"));
+        cmd.args(env::args_os().skip(1)).current_dir(&exe_dir);
+        if !cli_output {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.spawn();
         return;
     }
 
@@ -804,7 +809,7 @@ fn main() {
     }
 
     // Single-instance guard for persistent watch mode (skipped for --once / --pid).
-    let _instance_guard = if !args.once && args.target_pid.is_none() {
+    let mut instance_guard = if !args.once && args.target_pid.is_none() {
         match acquire_single_instance() {
             Some(h) => Some(h),
             None => {
@@ -920,6 +925,28 @@ fn main() {
 
         if cli_output {
             tail_log(&log_path, &mut log_offset);
+        }
+
+        // Self-restart cleanly when a 1-click in-app update writes `restart_watcher.flag`
+        // (or stages `pending_update\`), preserving our elevation level and mode.
+        let restart_flag = exe_dir.join("restart_watcher.flag");
+        if restart_flag.exists() || updater::staged_update_version(&exe_dir).is_some() {
+            if updater::staged_update_version(&exe_dir).is_some() {
+                let _ = updater::apply_staged_update(&exe_dir, false);
+            }
+            let _ = fs::remove_file(&restart_flag);
+            if let Some(h) = instance_guard.take() {
+                unsafe { CloseHandle(h) };
+            }
+            let mut cmd = Command::new(exe_dir.join("phoenix-stereo.exe"));
+            cmd.current_dir(&exe_dir);
+            if cli_output {
+                cmd.arg("--console");
+            } else {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let _ = cmd.spawn();
+            return;
         }
 
         if args.once {
