@@ -1,6 +1,6 @@
 //! Discord Phoenix Stereo Audio Hook DLL (`phoenix_stereo_hook.dll`).
 //!
-//! Hooks ten verified entry points inside `discord_media_core.dll` (Official Discord Phoenix 2.0)
+//! Hooks seventeen verified entry points inside `discord_media_core.dll` (Official Discord Phoenix 2.0)
 //! or nine inside `Discord.exe` / `discord_media.exe` (Legacy Beta / out-of-process mode) and hosts
 //! an optional native Tokyo Night docked overlay UI owned by Discord Phoenix's main window:
 //!   1. `AudioDeviceManager::open_device`   -> forces `capture_format.channels` (+0x73c / +0x824) 1 -> 2
@@ -12,7 +12,8 @@
 //!   7. `VoiceProcessingStage::configure`   -> forces `multi_channel_capture = true` (+0x67b)
 //!   8. `AudioProcessing::process_capture`  -> preserves L/R separation if APM/Krisp collapses stereo
 //!   9. `opus_encode_float`                 -> live mid-call CTL re-apply, DSP chain & L/R telemetry
-//!  10. `TapProducer::push` (Phoenix 2.0)   -> downmixes 2ch -> 1ch for mono taps (fixes Mic Test pitch)
+//!  10. `TapProducer::push` (Phoenix 2.0)   -> downmixes 2ch -> 1ch only for remaining mono taps
+//!  11-17. Self-Mic Test & Voice Messages   -> true 48 kHz 2ch stereo loopback + stereo Ogg/Opus voice messages
 
 mod dsp;
 mod trampoline;
@@ -29,7 +30,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_stereo_shared::{
-    calc_stolen_len, opus, parse_pe64_text, resolve_stereo_hooks,
+    calc_stolen_len, opus, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
     updater::{self, UpdateCheckResult, UpdateImportance, UpdateInfo},
     ResolvedStereo, StereoConfig,
 };
@@ -50,8 +51,11 @@ struct HotConfig {
     disable_dtx: bool,
     apm_stereo_guard: bool,
     verbose_stats: bool,
+    mic_test_stereo: bool,
+    voice_msg_stereo: bool,
     complexity: u8,
     lsb_depth: u8,
+    voice_msg_bitrate_kbps: u16,
 }
 
 impl HotConfig {
@@ -65,8 +69,11 @@ impl HotConfig {
         if cfg.disable_dtx { bits |= 1 << 5; }
         if cfg.apm_stereo_guard { bits |= 1 << 6; }
         if cfg.verbose_stats { bits |= 1 << 7; }
+        if cfg.mic_test_stereo { bits |= 1 << 24; }
+        if cfg.voice_msg_stereo { bits |= 1 << 25; }
         bits |= ((cfg.complexity.min(10) as u64) & 0xFF) << 8;
         bits |= ((cfg.lsb_depth.clamp(8, 24) as u64) & 0xFF) << 16;
+        bits |= ((cfg.voice_msg_bitrate_kbps.clamp(64, 510) as u64) & 0x3FF) << 26;
         bits
     }
 
@@ -74,6 +81,7 @@ impl HotConfig {
     fn load() -> Self {
         let bits = HOT_CFG.load(Ordering::Relaxed);
         let locked = CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed);
+        let raw_vm_kbps = ((bits >> 26) & 0x3FF) as u16;
         Self {
             enabled: ((bits & (1 << 0)) != 0) && !locked,
             cbr: (bits & (1 << 1)) != 0,
@@ -83,9 +91,22 @@ impl HotConfig {
             disable_dtx: (bits & (1 << 5)) != 0,
             apm_stereo_guard: (bits & (1 << 6)) != 0,
             verbose_stats: (bits & (1 << 7)) != 0,
+            mic_test_stereo: ((bits & (1 << 24)) != 0) && !locked,
+            voice_msg_stereo: ((bits & (1 << 25)) != 0) && !locked,
             complexity: ((bits >> 8) & 0xFF) as u8,
             lsb_depth: ((bits >> 16) & 0xFF) as u8,
+            voice_msg_bitrate_kbps: if raw_vm_kbps >= 64 { raw_vm_kbps } else { 128 },
         }
+    }
+
+    #[inline]
+    fn want_stereo_capture(self) -> bool {
+        self.enabled || self.mic_test_stereo || self.voice_msg_stereo
+    }
+
+    #[inline]
+    fn voice_msg_bitrate_bps(self) -> usize {
+        (self.voice_msg_bitrate_kbps.clamp(64, 510) as usize) * 1000
     }
 }
 
@@ -113,23 +134,37 @@ static ORIG_APM_PROCESS_CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_OPEN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AUDIO_DEV_REOPEN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TAP_PRODUCER_PUSH: AtomicUsize = AtomicUsize::new(0);
+static ORIG_RAW_OPUS_ENCODER_NEW: AtomicUsize = AtomicUsize::new(0);
+static ORIG_RAW_OPUS_ENCODE_FLOAT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OGG_OPUS_WRITER_NEW: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_TAP: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TAP_CONSUMER_READ: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MIX_INTO_OUTPUT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MIX_MONO_CONST_GAIN: AtomicUsize = AtomicUsize::new(0);
 
 // Auto-extracted `AudioDeviceManager` capture_format offsets (0x738/0x820 on 2.0, 0x748 on Beta)
 static CAPTURE_SR_OFF: AtomicUsize = AtomicUsize::new(0x748);
 static CAPTURE_CH_OFF: AtomicUsize = AtomicUsize::new(0x74c);
-// Auto-extracted `TapProducer::channels` (`u16`) offset (+0x20 on Phoenix 2.0)
+// Auto-extracted tap & OggOpus header offsets (+0x20 / +0x2c / +0x36 on Phoenix 2.0)
 static TAP_CH_OFF: AtomicUsize = AtomicUsize::new(0x20);
+static TAP_CONSUMER_CH_OFF: AtomicUsize = AtomicUsize::new(0x2c);
+static OGG_HEADER_CH_OFF: AtomicUsize = AtomicUsize::new(0x36);
 
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
+static STEREO_MIC_TEST_FRAMES: AtomicU64 = AtomicU64::new(0);
+static STEREO_VOICEMSG_FRAMES: AtomicU64 = AtomicU64::new(0);
+// Set to 1 by `Conn::set_codecs` when forcing a mono mic selection `0 -> 1`,
+// and consumed by `OpusEncoder::new` so mic encoders are never mistaken for native Go Live stereo.
+static PENDING_FORCED_MIC_ENCODER: AtomicU32 = AtomicU32::new(0);
 
 // Config generation counter for lock-free live mid-call Opus CTL updates on the audio thread
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
 static LAST_APPLIED_GEN: AtomicU64 = AtomicU64::new(0);
-// Default packed bits: all audio toggles on, verbose off, complexity=10, lsb_depth=24
-static HOT_CFG: AtomicU64 = AtomicU64::new(0x0018_0A7F);
+// Default packed bits: all audio toggles on, mic_test_stereo=1, voice_msg_stereo=1@128k, complexity=10, lsb_depth=24
+static HOT_CFG: AtomicU64 = AtomicU64::new(0x0002_0318_0A7F);
 // Lock-free linear gain multiplier for built-in dB volume booster (1.0 = 0 dB)
 static GAIN_MULT_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 static LAST_APPLIED_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
@@ -202,6 +237,78 @@ fn is_tracked_stereo_encoder(st: *mut c_void) -> bool {
     STEREO_ENCODERS
         .iter()
         .any(|slot| slot.load(Ordering::Acquire) == addr)
+}
+
+const MAX_VOICEMSG_ENCODERS: usize = 32;
+static VOICEMSG_ENCODERS: [AtomicUsize; MAX_VOICEMSG_ENCODERS] =
+    [const { AtomicUsize::new(0) }; MAX_VOICEMSG_ENCODERS];
+static VOICEMSG_ENCODER_NEXT: AtomicUsize = AtomicUsize::new(0);
+static ZERO_STEREO_1920: [f32; 1920] = [0.0f32; 1920];
+
+fn track_voicemsg_encoder(st: *mut c_void) {
+    let addr = st as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &VOICEMSG_ENCODERS {
+        if slot.load(Ordering::Relaxed) == addr {
+            return;
+        }
+    }
+    let idx = VOICEMSG_ENCODER_NEXT.fetch_add(1, Ordering::Relaxed) % MAX_VOICEMSG_ENCODERS;
+    VOICEMSG_ENCODERS[idx].store(addr, Ordering::Release);
+}
+
+fn is_voicemsg_encoder(st: *mut c_void) -> bool {
+    let addr = st as usize;
+    if addr == 0 {
+        return false;
+    }
+    VOICEMSG_ENCODERS
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) == addr)
+}
+
+struct TlsStereoScratch {
+    lb_ready: bool,
+    lb_src: usize,
+    lb_len: usize,
+    lb_buf: [f32; 1920],
+    lb_dsp_out: [f32; 1920],
+    lb_dsp: dsp::DspState,
+    lb_last_gain: f32,
+    vm_ready: bool,
+    vm_buf: [f32; 1920],
+    vm_dsp_out: [f32; 1920],
+    vm_dsp: dsp::DspState,
+    vm_last_gain: f32,
+}
+
+impl TlsStereoScratch {
+    fn new() -> Self {
+        Self {
+            lb_ready: false,
+            lb_src: 0,
+            lb_len: 0,
+            lb_buf: [0.0f32; 1920],
+            lb_dsp_out: [0.0f32; 1920],
+            lb_dsp: dsp::DspState::new(),
+            lb_last_gain: 1.0,
+            vm_ready: false,
+            vm_buf: [0.0f32; 1920],
+            vm_dsp_out: [0.0f32; 1920],
+            vm_dsp: dsp::DspState::new(),
+            vm_last_gain: 1.0,
+        }
+    }
+}
+
+thread_local! {
+    static IN_NATIVE_STEREO_ENCODER_NEW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static IN_VOICE_OPUS_ENCODER_NEW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static IN_VOICEMSG_ENCODER_NEW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TLS_STEREO_SCRATCH: core::cell::RefCell<TlsStereoScratch> =
+        core::cell::RefCell::new(TlsStereoScratch::new());
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +437,10 @@ pub(crate) fn update_config(cfg: StereoConfig) {
             || guard.disable_dtx != cfg.disable_dtx
             || guard.complexity != cfg.complexity
             || guard.lsb_depth != cfg.lsb_depth
-            || guard.apm_stereo_guard != cfg.apm_stereo_guard;
+            || guard.apm_stereo_guard != cfg.apm_stereo_guard
+            || guard.mic_test_stereo != cfg.mic_test_stereo
+            || guard.voice_msg_stereo != cfg.voice_msg_stereo
+            || guard.voice_msg_bitrate_kbps != cfg.voice_msg_bitrate_kbps;
         changed_gain = guard.gain_db != cfg.gain_db;
         *guard = cfg.clone();
     }
@@ -648,6 +758,41 @@ type FnAudioDevReopen =
     unsafe extern "C" fn(this: *mut u8, dir: u8, a3: usize, a4: usize);
 type FnTapProducerPush =
     unsafe extern "C" fn(tap: *mut u8, samples: *const f32, samples_len: usize, ts: u64);
+type FnRawOpusEncoderNew =
+    unsafe extern "C" fn(out: *mut u8, sr_enum: u8, ch_enum: u8, app_enum: u8) -> *mut u8;
+type FnRawOpusEncodeFloat = unsafe extern "C" fn(
+    out: *mut u8,
+    enc: *mut u8,
+    pcm_ptr: *const f32,
+    pcm_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> *mut u8;
+type FnOggOpusWriterNew =
+    unsafe extern "C" fn(out: *mut u8, writer: *mut u8, serial: u32, header_cfg: *mut u8) -> *mut u8;
+type FnCreateTap =
+    unsafe extern "C" fn(out: *mut u8, point: u8, channels: u16, buffer_ms: u32) -> *mut u8;
+type FnTapConsumerRead =
+    unsafe extern "C" fn(consumer: *mut u8, dst: *mut f32, len: usize) -> bool;
+type FnMixIntoOutput = unsafe extern "C" fn(
+    mode: u8,
+    out_buf: *mut f32,
+    out_len: usize,
+    src_buf: *const f32,
+    src_len: usize,
+    src_ch: usize,
+    out_ch: usize,
+    prev_gain: f32,
+    target_gain: f32,
+);
+type FnMixMonoConstGain = unsafe extern "C" fn(
+    mode: u8,
+    out_buf: *mut f32,
+    out_len: usize,
+    src_buf: *const f32,
+    src_len: usize,
+    gain_pair: u64,
+);
 
 // ---------------------------------------------------------------------------
 // Shared Opus CTL applier (used at encoder creation AND live mid-call)
@@ -729,6 +874,7 @@ unsafe extern "C" fn detour_conn_set_codecs(
         let prev = unsafe { *stereo_ptr };
         if prev != 1 {
             unsafe { *stereo_ptr = 1 };
+            PENDING_FORCED_MIC_ENCODER.store(1, Ordering::Release);
             log_line(&format!(
                 "Conn::set_codecs: forced stereo_send {prev} -> 1 (bitrate={} cbr={} celt={})",
                 opus::FIXED_BITRATE_BPS, cfg.cbr, cfg.force_celt
@@ -749,18 +895,28 @@ unsafe extern "C" fn detour_opus_encoder_new(
     cfg_ptr: *const u8,
 ) -> *mut u8 {
     let cfg = reload_config(false);
+    let consumed_forced_mic = PENDING_FORCED_MIC_ENCODER
+        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    let native_stereo = stereo_enum == 1 && !consumed_forced_mic;
     let effective = if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) {
         1
     } else {
         stereo_enum
     };
     log_line(&format!(
-        "OpusEncoder::new: pt={pt} stereo_enum={stereo_enum} -> {effective} ({})",
-        if effective == 1 { "2ch AUDIO" } else { "1ch VOIP" }
+        "OpusEncoder::new: pt={pt} stereo_enum={stereo_enum} -> {effective} ({}{})",
+        if effective == 1 { "2ch AUDIO" } else { "1ch VOIP" },
+        if native_stereo { ", native stereo" } else { "" }
     ));
+    IN_VOICE_OPUS_ENCODER_NEW.with(|c| c.set(true));
+    IN_NATIVE_STEREO_ENCODER_NEW.with(|c| c.set(native_stereo));
     let orig: FnOpusEncoderNew =
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODER_NEW.load(Ordering::Acquire)) };
-    unsafe { orig(out, pt, effective, cfg_ptr) }
+    let ret = unsafe { orig(out, pt, effective, cfg_ptr) };
+    IN_NATIVE_STEREO_ENCODER_NEW.with(|c| c.set(false));
+    IN_VOICE_OPUS_ENCODER_NEW.with(|c| c.set(false));
+    ret
 }
 
 unsafe extern "C" fn detour_opus_encoder_create(
@@ -771,6 +927,8 @@ unsafe extern "C" fn detour_opus_encoder_create(
 ) -> *mut c_void {
     let _ = reload_config(false);
     let hot = HotConfig::load();
+    let is_screenshare_native = IN_NATIVE_STEREO_ENCODER_NEW.with(|c| c.get());
+    let is_voicemsg_new = IN_VOICEMSG_ENCODER_NEW.with(|c| c.get());
     let orig_create: FnOpusEncoderCreate =
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODER_CREATE.load(Ordering::Acquire)) };
     let st = unsafe { orig_create(fs, channels, application, error) };
@@ -779,16 +937,21 @@ unsafe extern "C" fn detour_opus_encoder_create(
         ENCODER_EPOCH.fetch_add(1, Ordering::Release);
     }
 
-    if !st.is_null() && hot.enabled && channels == 2 && fs == 48_000 {
-        track_stereo_encoder(st);
-        LAST_APPLIED_GEN.store(CONFIG_GEN.load(Ordering::Acquire), Ordering::Release);
-        let orig_ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
-        if orig_ctl_addr != 0 {
-            let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(orig_ctl_addr) };
-            let applied = unsafe { apply_opus_ctls(ctl, st, &hot) };
-            log_line(&format!(
-                "opus_encoder_create: st={st:?} fs={fs} ch={channels} app={application} -> {applied}"
-            ));
+    if !st.is_null() && channels == 2 && fs == 48_000 {
+        if is_voicemsg_new || is_screenshare_native {
+            // Voice Message encoders are configured in `detour_raw_opus_encoder_new`;
+            // native Go Live / Soundshare stereo encoders must not receive mic DSP.
+        } else if hot.enabled {
+            track_stereo_encoder(st);
+            LAST_APPLIED_GEN.store(CONFIG_GEN.load(Ordering::Acquire), Ordering::Release);
+            let orig_ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
+            if orig_ctl_addr != 0 {
+                let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(orig_ctl_addr) };
+                let applied = unsafe { apply_opus_ctls(ctl, st, &hot) };
+                log_line(&format!(
+                    "opus_encoder_create: st={st:?} fs={fs} ch={channels} app={application} -> {applied}"
+                ));
+            }
         }
     } else if !st.is_null() {
         log_line(&format!(
@@ -809,6 +972,23 @@ unsafe extern "C" fn detour_opus_encoder_ctl(
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire)) };
 
     let hot = HotConfig::load();
+    if hot.voice_msg_stereo && is_voicemsg_encoder(st) {
+        match request {
+            opus::OPUS_SET_BITRATE => arg1 = hot.voice_msg_bitrate_bps(),
+            opus::OPUS_SET_DTX => arg1 = 0,
+            opus::OPUS_SET_FORCE_CHANNELS => arg1 = 2,
+            opus::OPUS_SET_FORCE_MODE if hot.force_celt => arg1 = opus::MODE_CELT_ONLY,
+            opus::OPUS_SET_SIGNAL if hot.music_signal => arg1 = opus::OPUS_SIGNAL_MUSIC,
+            opus::OPUS_SET_MAX_BANDWIDTH | opus::OPUS_SET_BANDWIDTH => {
+                arg1 = opus::OPUS_BANDWIDTH_FULLBAND;
+            }
+            opus::OPUS_SET_COMPLEXITY => arg1 = hot.complexity.min(10) as usize,
+            opus::OPUS_SET_LSB_DEPTH => arg1 = hot.lsb_depth.clamp(8, 24) as usize,
+            _ => {}
+        }
+        return unsafe { orig_ctl(st, request, arg1, arg2) };
+    }
+
     if hot.enabled && is_tracked_stereo_encoder(st) {
         match request {
             opus::OPUS_SET_BITRATE => {
@@ -857,8 +1037,9 @@ unsafe extern "C" fn detour_voice_processing_configure(
     capture_channels: usize,
     sample_rate_enum: u8,
 ) -> *mut u8 {
-    let cfg = reload_config(false);
-    if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) && !stage.is_null() {
+    let _ = reload_config(false);
+    let hot = HotConfig::load();
+    if hot.want_stereo_capture() && !stage.is_null() {
         let prev_67b = unsafe { *stage.add(0x67b) };
         let prev_67e = unsafe { *stage.add(0x67e) };
         if capture_channels >= 2 {
@@ -893,8 +1074,9 @@ unsafe fn force_capture_stereo_format(this: *mut u8, dir: u8, site: &str) {
     if dir != 0 || this.is_null() {
         return;
     }
-    let cfg = reload_config(false);
-    if !cfg.enabled || CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) {
+    let _ = reload_config(false);
+    let hot = HotConfig::load();
+    if !hot.want_stereo_capture() {
         return;
     }
     let sr_off = CAPTURE_SR_OFF.load(Ordering::Relaxed);
@@ -1015,7 +1197,7 @@ unsafe extern "C" fn detour_apm_process_capture(
 
     // 100% lock-free hot path on the real-time capture thread.
     let hot = HotConfig::load();
-    if !hot.enabled || apm.is_null() || samples_ptr.is_null() {
+    if !hot.want_stereo_capture() || apm.is_null() || samples_ptr.is_null() {
         return unsafe { orig(out, apm, samples_ptr, samples_len, meta) };
     }
 
@@ -1198,6 +1380,375 @@ unsafe extern "C" fn detour_opus_encode_float(
 }
 
 // ---------------------------------------------------------------------------
+// Self-Mic Test (True Stereo Loopback) & Voice Messages (Stereo Ogg/Opus)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn loopback_hooks_ready() -> bool {
+    ORIG_TAP_CONSUMER_READ.load(Ordering::Acquire) != 0
+        && ORIG_MIX_INTO_OUTPUT.load(Ordering::Acquire) != 0
+        && ORIG_MIX_MONO_CONST_GAIN.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+fn voicemsg_hooks_ready() -> bool {
+    ORIG_RAW_OPUS_ENCODER_NEW.load(Ordering::Acquire) != 0
+        && ORIG_OGG_OPUS_WRITER_NEW.load(Ordering::Acquire) != 0
+        && ORIG_RAW_OPUS_ENCODE_FLOAT.load(Ordering::Acquire) != 0
+        && ORIG_TAP_CONSUMER_READ.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+fn apply_isolated_stereo_dsp(
+    src: &[f32],
+    dst: &mut [f32],
+    scratch_out: &mut [f32],
+    dsp_state: &mut dsp::DspState,
+    last_gain: &mut f32,
+    frames: usize,
+    hot: &HotConfig,
+) {
+    let n = frames * 2;
+    if hot.enabled {
+        let target_gain = f32::from_bits(GAIN_MULT_BITS.load(Ordering::Relaxed));
+        let prev_gain = *last_gain;
+        let dsp_cfg = dsp::HotDspConfig::load();
+        let need = dsp_cfg.is_active()
+            || (target_gain - prev_gain).abs() > 1e-4
+            || (target_gain - 1.0).abs() > 1e-4;
+        if need {
+            let _ = dsp_state.process_frame(
+                &src[..n],
+                &mut scratch_out[..n],
+                frames,
+                &dsp_cfg,
+                prev_gain,
+                target_gain,
+            );
+            *last_gain = target_gain;
+            dst[..n].copy_from_slice(&scratch_out[..n]);
+            return;
+        }
+    }
+    dst[..n].copy_from_slice(&src[..n]);
+}
+
+#[inline]
+fn take_tls_loopback_stereo(src_buf: *const f32, dst: &mut [f32; 960]) -> Option<usize> {
+    TLS_STEREO_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.lb_ready && src_buf as usize == s.lb_src && s.lb_len <= dst.len() {
+            let len = s.lb_len;
+            dst[..len].copy_from_slice(&s.lb_buf[..len]);
+            s.lb_ready = false;
+            Some(len)
+        } else {
+            None
+        }
+    })
+}
+
+unsafe fn apply_voicemsg_opus_ctls(ctl: FnOpusEncoderCtl, st: *mut c_void, hot: &HotConfig) {
+    let _ = unsafe { ctl(st, opus::OPUS_SET_FORCE_CHANNELS, 2, 0) };
+    let _ = unsafe { ctl(st, opus::OPUS_SET_BITRATE, hot.voice_msg_bitrate_bps(), 0) };
+    if hot.force_celt {
+        let _ = unsafe { ctl(st, opus::OPUS_SET_FORCE_MODE, opus::MODE_CELT_ONLY, 0) };
+    }
+    if hot.music_signal {
+        let _ = unsafe { ctl(st, opus::OPUS_SET_SIGNAL, opus::OPUS_SIGNAL_MUSIC, 0) };
+    }
+    let _ = unsafe { ctl(st, opus::OPUS_SET_MAX_BANDWIDTH, opus::OPUS_BANDWIDTH_FULLBAND, 0) };
+    let _ = unsafe { ctl(st, opus::OPUS_SET_BANDWIDTH, opus::OPUS_BANDWIDTH_FULLBAND, 0) };
+    let _ = unsafe { ctl(st, opus::OPUS_SET_DTX, 0, 0) };
+    let _ = unsafe { ctl(st, opus::OPUS_SET_COMPLEXITY, hot.complexity.min(10) as usize, 0) };
+    let _ = unsafe { ctl(st, opus::OPUS_SET_LSB_DEPTH, hot.lsb_depth.clamp(8, 24) as usize, 0) };
+}
+
+unsafe extern "C" fn detour_create_tap(
+    out: *mut u8,
+    point: u8,
+    mut channels: u16,
+    buffer_ms: u32,
+) -> *mut u8 {
+    let hot = HotConfig::load();
+    if point == 1 && channels == 1 {
+        if hot.mic_test_stereo && loopback_hooks_ready() && buffer_ms == 200 {
+            channels = 2;
+            log_line("[mictest] create_tap(loopback): upgraded Mic Test tap channels 1 -> 2 (200ms stereo ring)");
+        } else if hot.voice_msg_stereo && voicemsg_hooks_ready() && buffer_ms == 2000 {
+            channels = 2;
+            log_line("[voicemsg] create_tap(voice_msg): upgraded Voice Message tap channels 1 -> 2 (2000ms stereo ring)");
+        }
+    }
+    let orig: FnCreateTap = unsafe { core::mem::transmute(ORIG_CREATE_TAP.load(Ordering::Acquire)) };
+    unsafe { orig(out, point, channels, buffer_ms) }
+}
+
+unsafe extern "C" fn detour_tap_consumer_read(
+    consumer: *mut u8,
+    dst: *mut f32,
+    len: usize,
+) -> bool {
+    let orig: FnTapConsumerRead =
+        unsafe { core::mem::transmute(ORIG_TAP_CONSUMER_READ.load(Ordering::Acquire)) };
+    if consumer.is_null() || dst.is_null() {
+        return unsafe { orig(consumer, dst, len) };
+    }
+
+    let ch_off = TAP_CONSUMER_CH_OFF.load(Ordering::Relaxed);
+    let tap_ch = unsafe { *(consumer.add(ch_off) as *const u16) };
+    let hot = HotConfig::load();
+
+    // Case 1: Self-Mic Test loopback consumer (expects 480 mono floats; stereo is 960)
+    if tap_ch == 2 && len == 480 {
+        let mut raw = [0.0f32; 960];
+        let ok = unsafe { orig(consumer, raw.as_mut_ptr(), 960) };
+        TLS_STEREO_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if ok {
+                let TlsStereoScratch {
+                    lb_buf,
+                    lb_dsp,
+                    lb_dsp_out,
+                    lb_last_gain,
+                    ..
+                } = &mut *s;
+                apply_isolated_stereo_dsp(&raw, lb_buf, lb_dsp_out, lb_dsp, lb_last_gain, 480, &hot);
+                // Feed live L/R peak & stereo correlation meters while running Self-Mic Test
+                let m = dsp::stereo_metrics_full(&lb_buf[..960]);
+                LAST_PEAK_L.store(m.0.to_bits(), Ordering::Relaxed);
+                LAST_PEAK_R.store(m.1.to_bits(), Ordering::Relaxed);
+                let pmax = m.0.max(m.1);
+                if pmax > 2e-4 {
+                    let is_st = m.2 > 1e-4 || m.2 > pmax * 0.02;
+                    LAST_TRUE_STEREO.store(is_st, Ordering::Relaxed);
+                    LAST_CORRELATION.store(m.3.to_bits(), Ordering::Relaxed);
+                }
+                LAST_ENCODE_TICK.store(unsafe { GetTickCount64() }, Ordering::Release);
+                s.lb_ready = true;
+                s.lb_src = dst as usize;
+                s.lb_len = 960;
+            } else {
+                s.lb_ready = false;
+            }
+        });
+        return ok;
+    }
+
+    // Case 2: Voice Message writer thread reading 20ms frame (`tap_ch == 2` up to `1920`, or mono fallback `960`)
+    let ok = unsafe { orig(consumer, dst, len) };
+    if ok
+        && hot.voice_msg_stereo
+        && ((tap_ch == 2 && len > 0 && len <= 1920 && (len & 1) == 0 && len != 480)
+            || (tap_ch == 1 && len == 960))
+    {
+        let slice = unsafe { core::slice::from_raw_parts(dst, len) };
+        TLS_STEREO_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if tap_ch == 2 {
+                s.vm_buf[..len].copy_from_slice(slice);
+                if len < 1920 {
+                    s.vm_buf[len..1920].fill(0.0);
+                }
+            } else {
+                for i in 0..960 {
+                    let v = slice[i];
+                    s.vm_buf[i * 2] = v;
+                    s.vm_buf[i * 2 + 1] = v;
+                }
+            }
+            s.vm_ready = true;
+        });
+    }
+    ok
+}
+
+unsafe extern "C" fn detour_mix_mono_const_gain(
+    mode: u8,
+    out_buf: *mut f32,
+    out_len: usize,
+    src_buf: *const f32,
+    src_len: usize,
+    gain_pair: u64,
+) {
+    let mut local_stereo = [0.0f32; 960];
+    if let Some(stereo_len) = take_tls_loopback_stereo(src_buf, &mut local_stereo) {
+        let mix_addr = ORIG_MIX_INTO_OUTPUT.load(Ordering::Acquire);
+        if mix_addr != 0 {
+            let gain = f32::from_bits(gain_pair as u32);
+            let orig_mix: FnMixIntoOutput = unsafe { core::mem::transmute(mix_addr) };
+            if STEREO_MIC_TEST_FRAMES.fetch_add(1, Ordering::Relaxed) == 0 {
+                log_line("[mictest] Active: mixing true 48 kHz 2ch stereo into Mic Test output!");
+            }
+            unsafe {
+                orig_mix(mode, out_buf, out_len, local_stereo.as_ptr(), stereo_len, 2, 2, gain, gain);
+            }
+            return;
+        }
+    }
+
+    let orig: FnMixMonoConstGain =
+        unsafe { core::mem::transmute(ORIG_MIX_MONO_CONST_GAIN.load(Ordering::Acquire)) };
+    unsafe { orig(mode, out_buf, out_len, src_buf, src_len, gain_pair) };
+}
+
+unsafe extern "C" fn detour_mix_into_output(
+    mode: u8,
+    out_buf: *mut f32,
+    out_len: usize,
+    src_buf: *const f32,
+    src_len: usize,
+    src_ch: usize,
+    out_ch: usize,
+    prev_gain: f32,
+    target_gain: f32,
+) {
+    let orig: FnMixIntoOutput =
+        unsafe { core::mem::transmute(ORIG_MIX_INTO_OUTPUT.load(Ordering::Acquire)) };
+    if src_ch == 1 {
+        let mut local_stereo = [0.0f32; 960];
+        if let Some(stereo_len) = take_tls_loopback_stereo(src_buf, &mut local_stereo) {
+            STEREO_MIC_TEST_FRAMES.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                orig(
+                    mode,
+                    out_buf,
+                    out_len,
+                    local_stereo.as_ptr(),
+                    stereo_len,
+                    2,
+                    out_ch,
+                    prev_gain,
+                    target_gain,
+                );
+            }
+            return;
+        }
+    }
+
+    unsafe { orig(mode, out_buf, out_len, src_buf, src_len, src_ch, out_ch, prev_gain, target_gain) };
+}
+
+unsafe extern "C" fn detour_raw_opus_encoder_new(
+    out: *mut u8,
+    sr_enum: u8,
+    ch_enum: u8,
+    app_enum: u8,
+) -> *mut u8 {
+    let orig: FnRawOpusEncoderNew =
+        unsafe { core::mem::transmute(ORIG_RAW_OPUS_ENCODER_NEW.load(Ordering::Acquire)) };
+    let from_voice_call = IN_VOICE_OPUS_ENCODER_NEW.with(|c| c.get());
+    let hot = HotConfig::load();
+
+    if !from_voice_call
+        && hot.voice_msg_stereo
+        && voicemsg_hooks_ready()
+        && sr_enum == 4
+        && ch_enum == 0
+        && app_enum == 0
+    {
+        IN_VOICEMSG_ENCODER_NEW.with(|c| c.set(true));
+        let ret = unsafe { orig(out, sr_enum, 1 /* Stereo */, 1 /* Audio */) };
+        IN_VOICEMSG_ENCODER_NEW.with(|c| c.set(false));
+
+        if !out.is_null() && unsafe { *out.add(0x32) } == 1 {
+            let raw_st = unsafe { *(out.add(0x28) as *const *mut c_void) };
+            if !raw_st.is_null() {
+                track_voicemsg_encoder(raw_st);
+                let ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
+                if ctl_addr != 0 {
+                    let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(ctl_addr) };
+                    unsafe { apply_voicemsg_opus_ctls(ctl, raw_st, &hot) };
+                }
+                log_line(&format!(
+                    "[voicemsg] Created 2ch stereo Voice Message Opus encoder @ {raw_st:?} (br={}kbps)",
+                    hot.voice_msg_bitrate_kbps
+                ));
+            }
+        }
+        return ret;
+    }
+
+    unsafe { orig(out, sr_enum, ch_enum, app_enum) }
+}
+
+unsafe extern "C" fn detour_ogg_opus_writer_new(
+    out: *mut u8,
+    writer: *mut u8,
+    serial: u32,
+    header_cfg: *mut u8,
+) -> *mut u8 {
+    let hot = HotConfig::load();
+    if hot.voice_msg_stereo && voicemsg_hooks_ready() && !header_cfg.is_null() {
+        let off = OGG_HEADER_CH_OFF.load(Ordering::Relaxed);
+        let ch_ptr = unsafe { header_cfg.add(off) };
+        if unsafe { *ch_ptr } == 1 {
+            unsafe { *ch_ptr = 2 };
+            log_line("[voicemsg] OggOpusWriter::new: set OpusHead channels 1 -> 2");
+        }
+    }
+    let orig: FnOggOpusWriterNew =
+        unsafe { core::mem::transmute(ORIG_OGG_OPUS_WRITER_NEW.load(Ordering::Acquire)) };
+    unsafe { orig(out, writer, serial, header_cfg) }
+}
+
+unsafe extern "C" fn detour_raw_opus_encode_float(
+    out: *mut u8,
+    enc: *mut u8,
+    pcm_ptr: *const f32,
+    pcm_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> *mut u8 {
+    let orig: FnRawOpusEncodeFloat =
+        unsafe { core::mem::transmute(ORIG_RAW_OPUS_ENCODE_FLOAT.load(Ordering::Acquire)) };
+    if !enc.is_null() && unsafe { *enc.add(0x32) } == 1 && pcm_len == 960 {
+        let raw_st = unsafe { *(enc.add(0x28) as *const *mut c_void) };
+        if is_voicemsg_encoder(raw_st) {
+            let hot = HotConfig::load();
+            let mut local_stereo = [0.0f32; 1920];
+            let has_frame = TLS_STEREO_SCRATCH.with(|cell| {
+                let mut s = cell.borrow_mut();
+                if !s.vm_ready {
+                    return false;
+                }
+                s.vm_ready = false;
+                let TlsStereoScratch {
+                    vm_buf,
+                    vm_dsp,
+                    vm_dsp_out,
+                    vm_last_gain,
+                    ..
+                } = &mut *s;
+                apply_isolated_stereo_dsp(
+                    vm_buf,
+                    &mut local_stereo,
+                    vm_dsp_out,
+                    vm_dsp,
+                    vm_last_gain,
+                    960,
+                    &hot,
+                );
+                true
+            });
+
+            if has_frame {
+                if STEREO_VOICEMSG_FRAMES.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let (pl, pr, pd) = stereo_metrics(&local_stereo);
+                    log_line(&format!(
+                        "[voicemsg] Encoding true 48 kHz 2ch stereo Ogg/Opus voice message frames (L={pl:.3} R={pr:.3} diff={pd:.3})!"
+                    ));
+                }
+                return unsafe { orig(out, enc, local_stereo.as_ptr(), 1920, out_buf, out_cap) };
+            }
+            return unsafe { orig(out, enc, ZERO_STEREO_1920.as_ptr(), 1920, out_buf, out_cap) };
+        }
+    }
+
+    unsafe { orig(out, enc, pcm_ptr, pcm_len, out_buf, out_cap) }
+}
+
+// ---------------------------------------------------------------------------
 // Module discovery, structural scanning & hook installation
 // ---------------------------------------------------------------------------
 
@@ -1222,7 +1773,9 @@ unsafe fn scan_module_stereo(base: *const u8) -> Option<(usize, usize, ResolvedS
         return None;
     }
     let text_slice = unsafe { core::slice::from_raw_parts(base.add(text.rva), text_len) };
-    let resolved = resolve_stereo_hooks(text_slice, text.rva);
+    let pdata_slice = parse_pe64_pdata(header)
+        .map(|(prva, psize, _)| unsafe { core::slice::from_raw_parts(base.add(prva), psize) });
+    let resolved = resolve_stereo_hooks_with_pdata(text_slice, text.rva, pdata_slice);
     Some((text.rva, text_len, resolved))
 }
 
@@ -1331,16 +1884,22 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     CAPTURE_SR_OFF.store(resolved.capture_sr_off, Ordering::Release);
     CAPTURE_CH_OFF.store(resolved.capture_ch_off, Ordering::Release);
     TAP_CH_OFF.store(resolved.tap_ch_off, Ordering::Release);
+    TAP_CONSUMER_CH_OFF.store(resolved.tap_consumer_ch_off, Ordering::Release);
+    OGG_HEADER_CH_OFF.store(resolved.ogg_header_ch_off, Ordering::Release);
     let is_phoenix_2 = mod_label == "discord_media_core.dll";
     let expected_total = if is_phoenix_2 || resolved.tap_producer_push.is_some() {
         ResolvedStereo::TOTAL_HOOKS
     } else {
-        ResolvedStereo::TOTAL_HOOKS - 1
+        ResolvedStereo::LEGACY_HOOKS
     };
     HOOKS_TOTAL_COUNT.store(expected_total as u32, Ordering::Release);
     log_line(&format!(
-        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x} tap_ch=+{:#x}",
-        resolved.capture_sr_off, resolved.capture_ch_off, resolved.tap_ch_off
+        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x} tap_ch=+{:#x}/+{:#x} ogg_ch=+{:#x}",
+        resolved.capture_sr_off,
+        resolved.capture_ch_off,
+        resolved.tap_ch_off,
+        resolved.tap_consumer_ch_off,
+        resolved.ogg_header_ch_off
     ));
 
     let mut installed = Vec::new();
@@ -1413,6 +1972,55 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
             resolved.tap_producer_push,
             detour_tap_producer_push as *const () as usize,
             &ORIG_TAP_PRODUCER_PUSH,
+            is_phoenix_2,
+        ),
+        (
+            "opus::Encoder::new (VoiceMsg)",
+            resolved.raw_opus_encoder_new,
+            detour_raw_opus_encoder_new as *const () as usize,
+            &ORIG_RAW_OPUS_ENCODER_NEW,
+            is_phoenix_2,
+        ),
+        (
+            "opus::Encoder::encode_float",
+            resolved.raw_opus_encode_float,
+            detour_raw_opus_encode_float as *const () as usize,
+            &ORIG_RAW_OPUS_ENCODE_FLOAT,
+            is_phoenix_2,
+        ),
+        (
+            "OggOpusWriter::new (OpusHead)",
+            resolved.ogg_opus_writer_new,
+            detour_ogg_opus_writer_new as *const () as usize,
+            &ORIG_OGG_OPUS_WRITER_NEW,
+            is_phoenix_2,
+        ),
+        (
+            "audio_pipeline::create_tap",
+            resolved.create_tap,
+            detour_create_tap as *const () as usize,
+            &ORIG_CREATE_TAP,
+            is_phoenix_2,
+        ),
+        (
+            "TapConsumer::read",
+            resolved.tap_consumer_read,
+            detour_tap_consumer_read as *const () as usize,
+            &ORIG_TAP_CONSUMER_READ,
+            is_phoenix_2,
+        ),
+        (
+            "mix_into_output (Loopback)",
+            resolved.mix_into_output,
+            detour_mix_into_output as *const () as usize,
+            &ORIG_MIX_INTO_OUTPUT,
+            is_phoenix_2,
+        ),
+        (
+            "mix_mono_const_gain (Loopback)",
+            resolved.mix_mono_const_gain,
+            detour_mix_mono_const_gain as *const () as usize,
+            &ORIG_MIX_MONO_CONST_GAIN,
             is_phoenix_2,
         ),
     ];

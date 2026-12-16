@@ -192,21 +192,40 @@ pub struct ResolvedStereo {
     pub apm_process_capture: Option<usize>,
     pub audio_dev_open: Option<usize>,
     pub audio_dev_reopen: Option<usize>,
-    /// Phoenix 2.0 `audio_pipeline::tap::TapProducer::push` (fixes Mic Test deep-pitch bug).
+    /// Phoenix 2.0 `audio_pipeline::tap::TapProducer::push` (fixes mono tap pitch).
     pub tap_producer_push: Option<usize>,
+    /// Phoenix 2.0 `opus::Encoder::new` (upgrades Voice Message encoder Mono/Voip -> Stereo/Audio).
+    pub raw_opus_encoder_new: Option<usize>,
+    /// Phoenix 2.0 `opus::Encoder::encode_float` (feeds true 2ch 1920-float stereo into Voice Messages).
+    pub raw_opus_encode_float: Option<usize>,
+    /// Phoenix 2.0 `OggOpusWriter::new` (sets RFC 7845 `OpusHead` channel count `1 -> 2`).
+    pub ogg_opus_writer_new: Option<usize>,
+    /// Phoenix 2.0 `audio_pipeline::create_tap` (upgrades Mic Test 200ms & Voice Msg 2000ms taps to 2ch).
+    pub create_tap: Option<usize>,
+    /// Phoenix 2.0 `TapConsumer::read` (reads full 2ch stereo for Mic Test loopback & Voice Messages).
+    pub tap_consumer_read: Option<usize>,
+    /// Phoenix 2.0 `mix_into_output` (SIMD stereo->stereo output mixer for Mic Test loopback).
+    pub mix_into_output: Option<usize>,
+    /// Phoenix 2.0 `mix_mono_to_stereo_const_gain` (steady-state Mic Test loopback redirector).
+    pub mix_mono_const_gain: Option<usize>,
     /// Auto-extracted `AudioDeviceManager` capture format offsets:
     /// `+0x738 / +0x73c` or `+0x820 / +0x824` on Official Phoenix 2.0, `+0x748 / +0x74c` on Legacy Beta.
     pub capture_sr_off: usize,
     pub capture_ch_off: usize,
     /// Auto-extracted `TapProducer::channels` (`u16`) offset (`+0x20` on Phoenix 2.0).
     pub tap_ch_off: usize,
+    /// Auto-extracted `TapConsumer::channels` (`u16`) offset (`+0x2c` on Phoenix 2.0).
+    pub tap_consumer_ch_off: usize,
+    /// Auto-extracted `OggOpusHeaderConfig::channels` (`u8`) offset (`+0x36` on Phoenix 2.0).
+    pub ogg_header_ch_off: usize,
 }
 
 impl ResolvedStereo {
-    pub const TOTAL_HOOKS: usize = 10;
+    pub const TOTAL_HOOKS: usize = 17;
+    pub const LEGACY_HOOKS: usize = 9;
 
     /// Returns `(name, rva, required_on_legacy_beta)` for every hook entry.
-    pub fn entries(&self) -> [(&'static str, Option<usize>, bool); 10] {
+    pub fn entries(&self) -> [(&'static str, Option<usize>, bool); 17] {
         [
             ("Conn::set_codecs", self.conn_set_codecs, true),
             ("OpusEncoder::new", self.opus_encoder_new, true),
@@ -218,12 +237,45 @@ impl ResolvedStereo {
             ("AudioDeviceManager::open_device", self.audio_dev_open, true),
             ("AudioDeviceManager::reopen_device", self.audio_dev_reopen, true),
             ("TapProducer::push", self.tap_producer_push, false),
+            ("opus::Encoder::new (VoiceMsg)", self.raw_opus_encoder_new, false),
+            ("opus::Encoder::encode_float", self.raw_opus_encode_float, false),
+            ("OggOpusWriter::new (OpusHead)", self.ogg_opus_writer_new, false),
+            ("audio_pipeline::create_tap", self.create_tap, false),
+            ("TapConsumer::read", self.tap_consumer_read, false),
+            ("mix_into_output (Loopback)", self.mix_into_output, false),
+            ("mix_mono_const_gain (Loopback)", self.mix_mono_const_gain, false),
         ]
     }
 
     pub fn resolved_count(&self) -> usize {
         self.entries().iter().filter(|(_, rva, _)| rva.is_some()).count()
     }
+}
+
+/// Binary-searches a PE64 `.pdata` `RUNTIME_FUNCTION` table (`12` bytes per entry)
+/// to find `(begin_rva, end_rva)` enclosing `rva`.
+pub fn pdata_enclosing_function(pdata: &[u8], rva: usize) -> Option<(usize, usize)> {
+    let count = pdata.len() / 12;
+    if count == 0 {
+        return None;
+    }
+    let target = rva as u32;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * 12;
+        let begin = u32::from_le_bytes(pdata[off..off + 4].try_into().ok()?);
+        let end = u32::from_le_bytes(pdata[off + 4..off + 8].try_into().ok()?);
+        if target < begin {
+            hi = mid;
+        } else if target >= end {
+            lo = mid + 1;
+        } else {
+            return Some((begin as usize, end as usize));
+        }
+    }
+    None
 }
 
 fn text_slice<'a>(text: &'a [u8], text_rva: usize, rva: usize, len: usize) -> Option<&'a [u8]> {
@@ -296,10 +348,20 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
 }
 
-/// Structurally resolves all 9 stereo hooks and version-specific capture format offsets
-/// inside a PE64 `.text` section (`discord_media_core.dll` on Phoenix 2.0, or
+/// Structurally resolves all stereo, Self-Mic Test, and Voice Message hooks and version-specific
+/// struct offsets inside a PE64 `.text` section (`discord_media_core.dll` on Phoenix 2.0, or
 /// `Discord.exe` / `discord_media.exe` on Legacy Beta).
 pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
+    resolve_stereo_hooks_with_pdata(text, text_rva, None)
+}
+
+/// Same as `resolve_stereo_hooks`, using optional PE64 `.pdata` `RUNTIME_FUNCTION` bounds
+/// for LLVM-resilient function boundary resolution across Stable and Canary builds.
+pub fn resolve_stereo_hooks_with_pdata(
+    text: &[u8],
+    text_rva: usize,
+    pdata: Option<&[u8]>,
+) -> ResolvedStereo {
     // 1. OpusEncoder::new
     let opus_new_hits = scan_aob(text, PAT_OPUS_ENCODER_NEW);
     let opus_encoder_new = if opus_new_hits.len() == 1 {
@@ -309,14 +371,16 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
     };
 
     // 2. opus_encoder_create & 3. opus_encoder_ctl traced structurally from OpusEncoder::new
+    let mut raw_opus_encoder_new = None;
     let mut opus_encoder_create = None;
     let mut opus_encoder_ctl = None;
     if let Some(new_rva) = opus_encoder_new {
-        // 1st call in OpusEncoder::new -> wrapper -> 1st call = opus_encoder_create (checks 48000 = 0xbb80)
+        // 1st call in OpusEncoder::new -> `opus::Encoder::new` -> 1st call = opus_encoder_create (checks 48000 = 0xbb80)
         if let Some((_, wrap_create)) = find_first_call_in(text, text_rva, new_rva + 0x20, 0x40) {
             if let Some((_, cand_create)) = find_first_call_in(text, text_rva, wrap_create, 0x60) {
                 if let Some(cb) = text_slice(text, text_rva, cand_create, 0x50) {
                     if find_subslice(cb, &[0x81, 0xF9, 0x80, 0xBB, 0x00, 0x00]).is_some() {
+                        raw_opus_encoder_new = Some(wrap_create);
                         opus_encoder_create = Some(cand_create);
                     }
                 }
@@ -555,25 +619,31 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
                         win[m8b + 14],
                     ]) as usize;
                     if (0x600..=0x1200).contains(&sr_off) && ch_off == sr_off + 4 {
-                        let fn_off_opt = walk_back_to_prologue(
-                            text,
-                            p,
-                            0x50,
-                            &[
-                                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-                                0x53,
-                            ],
-                        )
-                        .or_else(|| {
-                            walk_back_to_prologue(
-                                text,
-                                p,
-                                0x50,
-                                &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53],
-                            )
-                        });
-                        if let Some(fn_off) = fn_off_opt {
-                            open_hits.push((text_rva + fn_off, sr_off, ch_off));
+                        let fn_rva_opt = pdata
+                            .and_then(|pd| pdata_enclosing_function(pd, text_rva + p))
+                            .map(|(fb, _)| fb)
+                            .or_else(|| {
+                                walk_back_to_prologue(
+                                    text,
+                                    p,
+                                    0x70,
+                                    &[
+                                        0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                        0x56, 0x57, 0x53,
+                                    ],
+                                )
+                                .or_else(|| {
+                                    walk_back_to_prologue(
+                                        text,
+                                        p,
+                                        0x70,
+                                        &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53],
+                                    )
+                                })
+                                .map(|fo| text_rva + fo)
+                            });
+                        if let Some(fn_rva) = fn_rva_opt {
+                            open_hits.push((fn_rva, sr_off, ch_off));
                         }
                     }
                 }
@@ -612,23 +682,28 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
                         .wrapping_add(5)
                         .wrapping_add(rel as isize)) as usize;
                     if dst == open_rva {
-                        if let Some(fn_off) = walk_back_to_prologue(
-                            text,
-                            i,
-                            0x800,
-                            &[
-                                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-                                0x53, 0x48, 0x81, 0xEC,
-                            ],
-                        ) {
-                            if fn_off + 0x38 <= text.len()
-                                && find_subslice(
-                                    &text[fn_off..fn_off + 0x38],
-                                    &[0xFE, 0xFF, 0xFF, 0xFF, 0x89, 0xD3, 0x48, 0x89, 0xCE],
+                        let caller_rva = pdata
+                            .and_then(|pd| pdata_enclosing_function(pd, text_rva + i))
+                            .map(|(fb, _)| fb)
+                            .or_else(|| {
+                                walk_back_to_prologue(
+                                    text,
+                                    i,
+                                    0x800,
+                                    &[
+                                        0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                        0x56, 0x57, 0x53,
+                                    ],
                                 )
-                                .is_some()
-                            {
-                                cands.push(text_rva + fn_off);
+                                .map(|fo| text_rva + fo)
+                            });
+                        if let Some(fn_rva) = caller_rva {
+                            if let Some(hdr) = text_slice(text, text_rva, fn_rva, 0x50) {
+                                if find_subslice(hdr, &[0x89, 0xD3, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xB9]).is_some()
+                                    || find_subslice(hdr, &[0xFE, 0xFF, 0xFF, 0xFF, 0x89, 0xD3, 0x48, 0x89, 0xCE]).is_some()
+                                {
+                                    cands.push(fn_rva);
+                                }
                             }
                         }
                     }
@@ -685,6 +760,151 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
         (None, 0x20)
     };
 
+    // 11. opus::Encoder::encode_float (unique caller of `opus_encode_float` on Phoenix 2.0)
+    let mut raw_opus_encode_float = None;
+    if let (Some(ef_rva), Some(pd)) = (opus_encode_float, pdata) {
+        let mut ef_callers = Vec::new();
+        for i in 0..text.len().saturating_sub(5) {
+            if text[i] == 0xE8 {
+                let rel = i32::from_le_bytes([text[i + 1], text[i + 2], text[i + 3], text[i + 4]]);
+                let dst = (((text_rva + i) as isize)
+                    .wrapping_add(5)
+                    .wrapping_add(rel as isize)) as usize;
+                if dst == ef_rva {
+                    if let Some((fb, _)) = pdata_enclosing_function(pd, text_rva + i) {
+                        ef_callers.push(fb);
+                    }
+                }
+            }
+        }
+        ef_callers.sort_unstable();
+        ef_callers.dedup();
+        if ef_callers.len() == 1 {
+            raw_opus_encode_float = Some(ef_callers[0]);
+        }
+    }
+
+    // 12. OggOpusWriter::new (writes immediate `"OpusHead"` + version=1 + `[rdi+ch_off]`)
+    let mut ogg_hits: Vec<(usize, usize)> = Vec::new();
+    let opus_head_imm = b"OpusHead";
+    let mut opos = 0usize;
+    while opos + 0x70 <= text.len() {
+        if let Some(rel) = find_subslice(&text[opos..], opus_head_imm) {
+            let p = opos + rel;
+            let win = &text[p + 8..(p + 0x78).min(text.len())];
+            if let Some(vpos) = find_subslice(win, &[0xC6, 0x44, 0x30, 0x08, 0x01]) {
+                let tail = &win[vpos + 5..(vpos + 0x28).min(win.len())];
+                if let Some(cpos) = tail
+                    .windows(4)
+                    .position(|w| w[0] == 0x0F && w[1] == 0xB6 && (w[2] & 0xC7) == 0x47 && (0x20..=0x60).contains(&w[3]))
+                {
+                    let ch_off = tail[cpos + 3] as usize;
+                    let fn_rva = pdata
+                        .and_then(|pd| pdata_enclosing_function(pd, text_rva + p))
+                        .map(|(fb, _)| fb);
+                    if let Some(fb) = fn_rva {
+                        ogg_hits.push((fb, ch_off));
+                    }
+                }
+            }
+            opos = p + opus_head_imm.len();
+        } else {
+            break;
+        }
+    }
+    ogg_hits.dedup_by_key(|x| x.0);
+    let (ogg_opus_writer_new, ogg_header_ch_off) = if ogg_hits.len() == 1 {
+        (Some(ogg_hits[0].0), ogg_hits[0].1)
+    } else {
+        (None, 0x36)
+    };
+
+    // 13. audio_pipeline::create_tap (`ch * ms * 48`: `48 C1 E1 04 48 8D 14 49` near `41 83 F9 0B`)
+    let mut ctap_hits = Vec::new();
+    let mut cpos = 0usize;
+    while cpos + 8 <= text.len() {
+        if let Some(rel) = find_subslice(&text[cpos..], &[0x48, 0xC1, 0xE1, 0x04, 0x48, 0x8D, 0x14, 0x49]) {
+            let p = cpos + rel;
+            let lo = p.saturating_sub(0x30);
+            if find_subslice(&text[lo..p], &[0x41, 0x83, 0xF9, 0x0B]).is_some() {
+                if let Some((fb, _)) = pdata.and_then(|pd| pdata_enclosing_function(pd, text_rva + p)) {
+                    ctap_hits.push(fb);
+                }
+            }
+            cpos = p + 8;
+        } else {
+            break;
+        }
+    }
+    ctap_hits.sort_unstable();
+    ctap_hits.dedup();
+    let create_tap = if ctap_hits.len() == 1 { Some(ctap_hits[0]) } else { None };
+
+    // 14-16. Self-Mic Test Loopback: `mix_into_output`, `TapConsumer::read`, `mix_mono_to_stereo_const_gain`
+    let mut mix_into_output = None;
+    let mut tap_consumer_read = None;
+    let mut tap_consumer_ch_off = 0x2cusize;
+    let mut mix_mono_const_gain = None;
+    let mut lb_sites: Vec<(usize, usize)> = Vec::new();
+    let mut mpos = 0usize;
+    while mpos + 32 <= text.len() {
+        if let Some(rel) = find_subslice(&text[mpos..], &[0x48, 0xC7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00]) {
+            let p = mpos + rel;
+            let lo = p.saturating_sub(0x90);
+            if find_subslice(&text[lo..p], &[0x00, 0x00, 0xC0, 0x7F]).is_some() {
+                if let Some((_, dst)) = find_first_call_in(text, text_rva, text_rva + p + 9, 28) {
+                    lb_sites.push((p, dst));
+                }
+            }
+            mpos = p + 9;
+        } else {
+            break;
+        }
+    }
+    if lb_sites.len() == 1 {
+        let (lb_p, mix_dst) = lb_sites[0];
+        mix_into_output = Some(mix_dst);
+
+        let scan_lo = lb_p.saturating_sub(0x140);
+        let scan_hi = lb_p.saturating_sub(0x40);
+        for k in scan_lo..scan_hi {
+            if k + 8 <= text.len()
+                && text[k] == 0xE8
+                && text[k + 5] == 0x90
+                && text[k + 6] == 0x84
+                && text[k + 7] == 0xC0
+            {
+                let rel = i32::from_le_bytes([text[k + 1], text[k + 2], text[k + 3], text[k + 4]]);
+                let dst = (((text_rva + k) as isize)
+                    .wrapping_add(5)
+                    .wrapping_add(rel as isize)) as usize;
+                if let Some(body) = text_slice(text, text_rva, dst, 0x140) {
+                    if let Some(ch_i) = body.windows(4).position(|w| {
+                        w[0] == 0x0F && w[1] == 0xB7 && (w[2] & 0xF8) == 0x48 && (0x18..=0x48).contains(&w[3])
+                    }) {
+                        tap_consumer_read = Some(dst);
+                        tap_consumer_ch_off = body[ch_i + 3] as usize;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let jnp_lo = lb_p.saturating_sub(0xC0);
+        for k in jnp_lo..scan_hi {
+            if k + 6 <= text.len() && text[k] == 0x0F && text[k + 1] == 0x8B {
+                let rel = i32::from_le_bytes([text[k + 2], text[k + 3], text[k + 4], text[k + 5]]);
+                let tgt = (((text_rva + k) as isize)
+                    .wrapping_add(6)
+                    .wrapping_add(rel as isize)) as usize;
+                if let Some((_, mc_dst)) = find_first_call_in(text, text_rva, tgt, 0x50) {
+                    mix_mono_const_gain = Some(mc_dst);
+                }
+                break;
+            }
+        }
+    }
+
     ResolvedStereo {
         opus_encoder_ctl,
         opus_encode_float,
@@ -696,9 +916,18 @@ pub fn resolve_stereo_hooks(text: &[u8], text_rva: usize) -> ResolvedStereo {
         audio_dev_open,
         audio_dev_reopen,
         tap_producer_push,
+        raw_opus_encoder_new,
+        raw_opus_encode_float,
+        ogg_opus_writer_new,
+        create_tap,
+        tap_consumer_read,
+        mix_into_output,
+        mix_mono_const_gain,
         capture_sr_off,
         capture_ch_off,
         tap_ch_off,
+        tap_consumer_ch_off,
+        ogg_header_ch_off,
     }
 }
 
@@ -873,6 +1102,12 @@ pub struct StereoConfig {
     pub lsb_depth: u8,
     /// Restore raw stereo PCM if APM/Krisp collapses L/R separation to dual-mono.
     pub apm_stereo_guard: bool,
+    /// Enable true 48 kHz 2ch stereo in Discord Settings -> Voice & Video -> Mic Test.
+    pub mic_test_stereo: bool,
+    /// Enable true 48 kHz 2ch stereo Ogg/Opus recording for Voice Messages.
+    pub voice_msg_stereo: bool,
+    /// Target Opus bitrate in kbps for Stereo Voice Messages (64..=510, default 128).
+    pub voice_msg_bitrate_kbps: u16,
     /// Enable the native docked overlay UI inside Discord Phoenix.
     pub ui_enabled: bool,
     /// Start the overlay UI collapsed to a compact status pill.
@@ -909,6 +1144,9 @@ impl Default for StereoConfig {
             complexity: 10,
             lsb_depth: 24,
             apm_stereo_guard: true,
+            mic_test_stereo: true,
+            voice_msg_stereo: true,
+            voice_msg_bitrate_kbps: 128,
             ui_enabled: true,
             ui_minimized: true,
             ui_offset_x: 12,
@@ -945,6 +1183,9 @@ impl StereoConfig {
              complexity={}\n\
              lsb_depth={}\n\
              apm_stereo_guard={}\n\
+             mic_test_stereo={}\n\
+             voice_msg_stereo={}\n\
+             voice_msg_bitrate_kbps={}\n\
              ui_enabled={}\n\
              ui_minimized={}\n\
              ui_offset_x={}\n\
@@ -972,6 +1213,9 @@ impl StereoConfig {
             self.complexity,
             self.lsb_depth,
             self.apm_stereo_guard,
+            self.mic_test_stereo,
+            self.voice_msg_stereo,
+            self.voice_msg_bitrate_kbps.clamp(64, 510),
             self.ui_enabled,
             self.ui_minimized,
             self.ui_offset_x,
@@ -1058,6 +1302,13 @@ impl StereoConfig {
                         }
                     }
                     "apm_stereo_guard" => cfg.apm_stereo_guard = as_bool,
+                    "mic_test_stereo" => cfg.mic_test_stereo = as_bool,
+                    "voice_msg_stereo" => cfg.voice_msg_stereo = as_bool,
+                    "voice_msg_bitrate_kbps" => {
+                        if let Ok(n) = val.parse::<u16>() {
+                            cfg.voice_msg_bitrate_kbps = n.clamp(64, 510);
+                        }
+                    }
                     "ui_enabled" => cfg.ui_enabled = as_bool,
                     "ui_minimized" => cfg.ui_minimized = as_bool,
                     "ui_offset_x" => {
@@ -1227,6 +1478,51 @@ pub fn parse_pe64_text(header: &[u8]) -> Option<TextSection> {
     None
 }
 
+/// Parses the Exception Directory (`.pdata` `RUNTIME_FUNCTION` table) location from a PE64 header.
+/// Returns `(rva, size, raw_offset)` so callers can slice `.pdata` from either memory or disk.
+pub fn parse_pe64_pdata(header: &[u8]) -> Option<(usize, usize, usize)> {
+    if header.len() < 0x100 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(header[0x3C..0x40].try_into().ok()?) as usize;
+    if pe_off + 24 > header.len() || &header[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe_off + 4;
+    let num_sections = u16::from_le_bytes(header[coff + 2..coff + 4].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(header[coff + 16..coff + 18].try_into().ok()?) as usize;
+    let opt = coff + 20;
+    if opt + opt_size > header.len() || opt_size < 144 {
+        return None;
+    }
+    if u16::from_le_bytes(header[opt..opt + 2].try_into().ok()?) != 0x20B {
+        return None;
+    }
+    // OptionalHeader DataDirectory[3] (Exception Table) lives at opt + 112 + 24 = opt + 136
+    let exc_rva = u32::from_le_bytes(header[opt + 136..opt + 140].try_into().ok()?) as usize;
+    let exc_size = u32::from_le_bytes(header[opt + 140..opt + 144].try_into().ok()?) as usize;
+    if exc_rva == 0 || exc_size < 12 {
+        return None;
+    }
+    let sec_table = opt + opt_size;
+    if sec_table + num_sections * 40 > header.len() {
+        return None;
+    }
+    for i in 0..num_sections {
+        let s = sec_table + i * 40;
+        let vsize = u32::from_le_bytes(header[s + 8..s + 12].try_into().ok()?) as usize;
+        let srva = u32::from_le_bytes(header[s + 12..s + 16].try_into().ok()?) as usize;
+        let rsize = u32::from_le_bytes(header[s + 16..s + 20].try_into().ok()?) as usize;
+        let roff = u32::from_le_bytes(header[s + 20..s + 24].try_into().ok()?) as usize;
+        let span = vsize.max(rsize);
+        if exc_rva >= srva && exc_rva < srva + span {
+            let raw_offset = roff + (exc_rva - srva);
+            return Some((exc_rva, exc_size, raw_offset));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,6 +1552,9 @@ mod tests {
             complexity: 9,
             lsb_depth: 24,
             apm_stereo_guard: false,
+            mic_test_stereo: false,
+            voice_msg_stereo: true,
+            voice_msg_bitrate_kbps: 256,
             ui_enabled: true,
             ui_minimized: false,
             ui_offset_x: 42,

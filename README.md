@@ -18,6 +18,7 @@ Discord Project Phoenix (and Discord Electron) downmixes microphone capture to m
 
 ### What it does
 - **True 2-channel stereo at 510 kbps** — locks Opus to 510k CBR, CELT-only, 20 kHz fullband, music signal, complexity 10, 24-bit input, and DTX off.
+- **True Stereo Self-Mic Test & Voice Messages** — upgrades Settings -> Mic Test loopback and Voice Message Ogg/Opus recordings (`64–510 kbps`, right-click in Codec tab) to true 48 kHz 2-channel stereo with isolated DSP.
 - **Real-time DSP suite** — built-in dB booster (`-12` to `+30 dB`), Soft Limiter / Hard Clip overdrive, Stereo Width (`0–200%`), Balance, Swap L/R, Haas mono-to-stereo widener, 3-Band EQ, 80 Hz HPF, Noise Gate, and 3:1 Voice Compressor.
 - **Tokyo Night 3-tab overlay** — `Main` / `DSP` / `Codec` tabs, 4 named profiles (`Clean`, `Vocal`, `Music`, `Boost`), live L/R peak meters, live bitrate & L/R phase correlation meter, and automatic Windows WASAPI mono/44.1 kHz warning (1-click opens `mmsys.cpl`).
 - **Global hotkeys & 1-click auto-update** — works in-game (`Alt+Shift+S/T/B/P`), auto-starts silently with Windows, and downloads/installs [GitHub releases](https://github.com/99f9/PhoenixStereo/releases) directly from the overlay.
@@ -39,14 +40,15 @@ Download a release (or clone this repo) and double-click **`install.bat`** *(aut
 > powershell -ExecutionPolicy Bypass -File .\install.ps1
 > ```
 
-The installer copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
+The installer scans your PC for installed Discord Phoenix builds (Stable, Canary, PTB, Legacy Beta), lets you pick which build(s) to target (or **All**), copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
 
-To update to the latest GitHub release (preserving your settings), double-click **`update.bat`** (also copied into `%LocalAppData%\PhoenixStereo`) or run:
+To update to the latest GitHub release or change your targeted Discord builds (preserving your settings), double-click **`update.bat`** (also copied into `%LocalAppData%\PhoenixStereo`) or run:
 
 ```powershell
-# Update from github.com/99f9/PhoenixStereo (or run from %LocalAppData%\PhoenixStereo\update.ps1)
+# Update from github.com/99f9/PhoenixStereo (or change target builds)
 .\update.ps1
 
+.\install.ps1 -Channels stable,canary   # non-interactive build selection (or "all")
 .\install.ps1 -Status
 .\install.ps1 -Uninstall
 ```
@@ -116,10 +118,12 @@ Normally `phoenix-stereo.exe` starts silently with no console window. If you wan
 
 | Flag | Description |
 |---|---|
+| `--channels <list>` | Target specific build(s): `stable`, `canary`, `ptb`, `beta`, comma list, or `all` |
+| `--stable-only` / `--all-channels` | Shorthand for `--channels stable` or `--channels all` |
 | `--console` | Attach/open a console and stream live logs |
 | `--once` | Attach to running Discord Phoenix and exit |
 | `--launch <path>` | Launch Discord Phoenix and attach automatically |
-| `--verify <path>` | Offline check of all 9 signatures against a Phoenix binary |
+| `--verify <path>` | Offline check of all 17 signatures against a Phoenix binary |
 | `--check-update` | Check `github.com/99f9/PhoenixStereo` for a newer release |
 | `--gain <dB>` | Set initial volume boost (`-12` to `+30`, default `0`) |
 | `--vbr` / `--cbr` | Toggle VBR vs Constant Bitrate |
@@ -130,6 +134,9 @@ Normally `phoenix-stereo.exe` starts silently with no console window. If you wan
 | `--complexity <0-10>` | Opus encoder complexity (default `10`) |
 | `--lsb-depth <8-24>` | Input bit-depth hint (default `24`) |
 | `--no-apm-guard` | Disable automatic dual-mono recovery |
+| `--no-mic-test-stereo` | Disable true 2ch stereo in Settings -> Mic Test |
+| `--no-voice-msg-stereo` | Disable true 2ch stereo Ogg/Opus for Voice Messages |
+| `--voice-msg-bitrate <64-510>` | Stereo Voice Message bitrate in kbps (default `128`) |
 | `--no-ui` / `--expanded` | Disable overlay or start it expanded |
 | `--verbose` | Log periodic PCM/Opus stereo stats |
 | `--reset-config` | Reset `phoenix_stereo.ini` to defaults |

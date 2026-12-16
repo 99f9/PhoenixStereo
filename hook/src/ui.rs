@@ -110,7 +110,7 @@ const HAAS_LABELS: [&str; 5] = ["Off", "4ms", "8ms", "12ms", "18ms"];
 const GATE_PRESETS: [i16; 5] = [GATE_OFF_DB, -50, -42, -34, -26];
 const GATE_LABELS: [&str; 5] = ["Off", "-50", "-42", "-34", "-26"];
 
-const TOGGLE_LABELS: [&str; 7] = [
+const TOGGLE_LABELS: [&str; 9] = [
     "CBR (Constant Bitrate)",
     "Force CELT Only",
     "Music Signal Tuning",
@@ -118,6 +118,8 @@ const TOGGLE_LABELS: [&str; 7] = [
     "Disable DTX (No Cutouts)",
     "Max Precision (C10 · 24-bit)",
     "APM Stereo Guard",
+    "Mic Test Stereo (Self-Test)",
+    "Voice Messages Stereo",
 ];
 
 const COL_BG: COLORREF = rgb(0x16, 0x17, 0x22);
@@ -635,8 +637,8 @@ impl UiState {
             }
             Tab::Codec => {
                 for i in 0..TOGGLE_LABELS.len() {
-                    let ry = 174 + (i as i32) * 24;
-                    if in_rect(lx, ly, 12, ry, 308, ry + 24) {
+                    let ry = 173 + (i as i32) * 19;
+                    if in_rect(lx, ly, 12, ry, 308, ry + 19) {
                         return HitZone::CodecToggle(i);
                     }
                 }
@@ -1173,6 +1175,16 @@ impl UiState {
                         }
                     }
                     6 => self.cfg.apm_stereo_guard = !self.cfg.apm_stereo_guard,
+                    7 => self.cfg.mic_test_stereo = !self.cfg.mic_test_stereo,
+                    8 => {
+                        self.cfg.voice_msg_stereo = !self.cfg.voice_msg_stereo;
+                        if self.cfg.voice_msg_stereo {
+                            self.show_toast(format!(
+                                "Voice Msg Stereo: {} kbps (right-click for bitrate)",
+                                self.cfg.voice_msg_bitrate_kbps
+                            ));
+                        }
+                    }
                     _ => return,
                 }
                 self.commit_config();
@@ -3017,7 +3029,7 @@ impl UiState {
     }
 
     unsafe fn paint_tab_codec(&self, dc: HDC) {
-        // --- 7 Opus & APM Toggles Card (y = 170..346) ---
+        // --- 9 Opus, APM, Mic Test & Voice Msg Toggles Card (y = 170..346) ---
         unsafe {
             fill_round_rect(
                 dc,
@@ -3038,9 +3050,12 @@ impl UiState {
             self.cfg.disable_dtx,
             self.cfg.complexity == 10 && self.cfg.lsb_depth == 24,
             self.cfg.apm_stereo_guard,
+            self.cfg.mic_test_stereo,
+            self.cfg.voice_msg_stereo,
         ];
+        let vm_tag = format!("{}k", self.cfg.voice_msg_bitrate_kbps);
         for (i, (&lbl, &on)) in TOGGLE_LABELS.iter().zip(values.iter()).enumerate() {
-            let ry = 174 + (i as i32) * 24;
+            let ry = 173 + (i as i32) * 19;
             if self.hover == HitZone::CodecToggle(i) {
                 unsafe {
                     fill_round_rect(
@@ -3048,19 +3063,26 @@ impl UiState {
                         self.s(15),
                         self.s(ry),
                         self.s(305),
-                        self.s(ry + 24),
-                        self.s(5),
+                        self.s(ry + 19),
+                        self.s(4),
                         COL_HOVER,
                         COL_HOVER,
                     );
                 }
             }
+            let status_txt = if i == 8 && on {
+                vm_tag.as_str()
+            } else if on {
+                "ON"
+            } else {
+                "OFF"
+            };
             unsafe {
                 fill_circle(
                     dc,
                     self.s(21),
-                    self.s(ry + 9),
-                    self.s(6),
+                    self.s(ry + 7),
+                    self.s(5),
                     if on { COL_LIME } else { COL_SUBTLE },
                 );
                 draw_text(
@@ -3069,18 +3091,18 @@ impl UiState {
                     self.s(34),
                     self.s(ry),
                     self.s(252),
-                    self.s(ry + 24),
+                    self.s(ry + 19),
                     self.fonts.reg,
                     if on { COL_BRIGHT } else { COL_MUTED },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 draw_text(
                     dc,
-                    if on { "ON" } else { "OFF" },
-                    self.s(264),
+                    status_txt,
+                    self.s(258),
                     self.s(ry),
                     self.s(300),
-                    self.s(ry + 24),
+                    self.s(ry + 19),
                     self.fonts.mono_tiny,
                     if on { COL_SKY } else { COL_SUBTLE },
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -3647,6 +3669,26 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONUP => {
             if state.is_minimized() {
                 unsafe { state.handle_click(HitZone::BtnHide) };
+            } else {
+                let px = (lparam & 0xFFFF) as i16 as i32;
+                let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let lx = state.to_logical(px);
+                let ly = state.to_logical(py);
+                if state.hit_test(lx, ly) == HitZone::CodecToggle(8) {
+                    state.cfg.voice_msg_bitrate_kbps = match state.cfg.voice_msg_bitrate_kbps {
+                        ..=95 => 128,
+                        96..=191 => 256,
+                        192..=383 => 510,
+                        _ => 64,
+                    };
+                    state.cfg.voice_msg_stereo = true;
+                    state.commit_config();
+                    state.show_toast(format!(
+                        "Voice Msg Stereo: {} kbps",
+                        state.cfg.voice_msg_bitrate_kbps
+                    ));
+                    unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                }
             }
             0
         }

@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use phoenix_stereo_shared::{
-    calc_stolen_len, opus, parse_pe64_text, resolve_stereo_hooks,
+    calc_stolen_len, opus, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
     updater::{self, UpdateCheckResult},
     StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
 };
@@ -29,6 +29,137 @@ use win32::*;
 
 const HOOK_DLL_NAME: &str = "phoenix_stereo_hook.dll";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\PhoenixStereoWatcher_99f9";
+const CHANNELS_FILE: &str = "phoenix_stereo_channels.txt";
+
+/// Selected Discord Phoenix release channel(s) to target.
+/// Classic Electron Discord (`\app-1.0.*\`) is always excluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChannelFilter {
+    stable: bool,
+    canary: bool,
+    ptb: bool,
+    beta: bool,
+}
+
+impl ChannelFilter {
+    const fn all() -> Self {
+        Self {
+            stable: true,
+            canary: true,
+            ptb: true,
+            beta: true,
+        }
+    }
+
+    const fn stable_only() -> Self {
+        Self {
+            stable: true,
+            canary: false,
+            ptb: false,
+            beta: false,
+        }
+    }
+
+    fn is_all(self) -> bool {
+        self.stable && self.canary && self.ptb && self.beta
+    }
+
+    fn parse(raw: &str) -> Self {
+        let mut f = Self {
+            stable: false,
+            canary: false,
+            ptb: false,
+            beta: false,
+        };
+        let mut any = false;
+        for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let t = tok.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                continue;
+            }
+            match t.as_str() {
+                "all" | "*" => return Self::all(),
+                "stable" | "discord" => {
+                    f.stable = true;
+                    any = true;
+                }
+                "canary" | "discordcanary" => {
+                    f.canary = true;
+                    any = true;
+                }
+                "ptb" | "discordptb" => {
+                    f.ptb = true;
+                    any = true;
+                }
+                "beta" | "legacy" | "discordphoenix" => {
+                    f.beta = true;
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        if any { f } else { Self::all() }
+    }
+
+    fn to_csv(self) -> String {
+        if self.is_all() {
+            return "all".to_string();
+        }
+        let mut parts = Vec::new();
+        if self.stable {
+            parts.push("stable");
+        }
+        if self.canary {
+            parts.push("canary");
+        }
+        if self.ptb {
+            parts.push("ptb");
+        }
+        if self.beta {
+            parts.push("beta");
+        }
+        if parts.is_empty() {
+            "all".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+
+    fn matches_path(self, path: &Path) -> bool {
+        let low = path.to_string_lossy().to_ascii_lowercase();
+        // Always reject classic Electron Discord (`\Discord*\app-1.0.*`).
+        if low.contains("\\discord\\app-")
+            || low.contains("\\discordcanary\\app-")
+            || low.contains("\\discordptb\\app-")
+        {
+            return false;
+        }
+        if low.contains("\\discordcanary\\") || low.ends_with("\\discordcanary.exe") {
+            return self.canary;
+        }
+        if low.contains("\\discordptb\\") || low.ends_with("\\discordptb.exe") {
+            return self.ptb;
+        }
+        if low.contains("\\discordphoenix\\")
+            || (!low.contains("\\phoenix-") && low.contains("\\app\\"))
+        {
+            return self.beta;
+        }
+        if low.contains("\\discord\\phoenix-") || low.contains("\\discord\\") {
+            return self.stable;
+        }
+        self.stable || self.beta
+    }
+}
+
+fn load_saved_channel_filter(exe_dir: &Path) -> Option<ChannelFilter> {
+    let raw = fs::read_to_string(exe_dir.join(CHANNELS_FILE)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(ChannelFilter::parse(trimmed))
+}
 
 /// Explicit CLI overrides so saved in-app UI settings / drag position persist across runs.
 #[derive(Default)]
@@ -42,6 +173,9 @@ struct ConfigOverrides {
     complexity: Option<u8>,
     lsb_depth: Option<u8>,
     apm_stereo_guard: Option<bool>,
+    mic_test_stereo: Option<bool>,
+    voice_msg_stereo: Option<bool>,
+    voice_msg_bitrate_kbps: Option<u16>,
     ui_enabled: Option<bool>,
     ui_minimized: Option<bool>,
     verbose_stats: Option<bool>,
@@ -77,6 +211,15 @@ impl ConfigOverrides {
         if let Some(v) = self.apm_stereo_guard {
             cfg.apm_stereo_guard = v;
         }
+        if let Some(v) = self.mic_test_stereo {
+            cfg.mic_test_stereo = v;
+        }
+        if let Some(v) = self.voice_msg_stereo {
+            cfg.voice_msg_stereo = v;
+        }
+        if let Some(v) = self.voice_msg_bitrate_kbps {
+            cfg.voice_msg_bitrate_kbps = v;
+        }
         if let Some(v) = self.ui_enabled {
             cfg.ui_enabled = v;
         }
@@ -94,6 +237,9 @@ struct Args {
     oop_only: bool,
     in_process_only: bool,
     target_pid: Option<u32>,
+    channels: Option<String>,
+    stable_only: bool,
+    all_channels: bool,
     once: bool,
     console_mode: bool,
     silent_mode: bool,
@@ -135,7 +281,7 @@ fn print_help() {
            --silent            Force silent background mode (no console output)\n\
            --once              Attach to currently running target process(es) and exit\n\
            --launch <PATH>     Launch Discord Phoenix from <PATH> and attach automatically\n\
-           --verify <PATH>     Offline dry-run: verify all 10 hooks against Discord.exe / discord_media_core.dll\n\
+           --verify <PATH>     Offline dry-run: verify all 17 hooks against Discord.exe / discord_media_core.dll\n\
            --check-update      Check GitHub (99f9/PhoenixStereo) for a newer release\n\n\
          AUDIO OPTIONS:\n\
            --gain <dB>         Built-in mic volume boost/cut in dB (-12..=+30, default: 0)\n\
@@ -146,8 +292,14 @@ fn print_help() {
            --allow-dtx         Keep Opus DTX enabled (default forces DTX off)\n\
            --complexity <0-10> Opus encoder complexity (default: 10)\n\
            --lsb-depth <8-24>  PCM input precision hint in bits (default: 24)\n\
-           --no-apm-guard      Disable automatic stereo recovery if APM/Krisp collapses L/R\n\n\
+           --no-apm-guard      Disable automatic stereo recovery if APM/Krisp collapses L/R\n\
+           --no-mic-test-stereo  Disable true 2ch stereo in Settings -> Mic Test\n\
+           --no-voice-msg-stereo Disable true 2ch stereo Ogg/Opus for Voice Messages\n\
+           --voice-msg-bitrate <64-510> Stereo Voice Message Opus bitrate in kbps (default: 128)\n\n\
          UI & TARGETING OPTIONS:\n\
+           --channels <LIST>   Target specific build(s): stable, canary, ptb, beta, comma list, or all\n\
+           --stable-only       Only target Discord Stable Phoenix\n\
+           --all-channels      Target all Discord Phoenix builds (Stable/Canary/PTB/Beta)\n\
            --no-ui             Disable the in-app docked overlay UI\n\
            --expanded          Start the overlay UI expanded instead of minimized pill\n\
            --verbose           Log periodic per-frame PCM/Opus stereo diagnostics\n\
@@ -177,6 +329,9 @@ fn parse_args() -> Result<Args, String> {
         oop_only: false,
         in_process_only: false,
         target_pid: None,
+        channels: None,
+        stable_only: false,
+        all_channels: false,
         once: false,
         console_mode: false,
         silent_mode: false,
@@ -202,6 +357,20 @@ fn parse_args() -> Result<Args, String> {
             "--no-fullband" => args.overrides.fullband = Some(false),
             "--allow-dtx" => args.overrides.disable_dtx = Some(false),
             "--no-apm-guard" => args.overrides.apm_stereo_guard = Some(false),
+            "--no-mic-test-stereo" => args.overrides.mic_test_stereo = Some(false),
+            "--no-voice-msg-stereo" => args.overrides.voice_msg_stereo = Some(false),
+            "--voice-msg-bitrate" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--voice-msg-bitrate requires 64..=510 (kbps)".to_string())?;
+                let n: u16 = val
+                    .parse()
+                    .map_err(|_| format!("invalid voice-msg-bitrate '{val}'"))?;
+                if !(64..=510).contains(&n) {
+                    return Err(format!("voice-msg-bitrate {n} out of range (64..=510)"));
+                }
+                args.overrides.voice_msg_bitrate_kbps = Some(n);
+            }
             "--no-ui" => args.overrides.ui_enabled = Some(false),
             "--ui" => args.overrides.ui_enabled = Some(true),
             "--expanded" => args.overrides.ui_minimized = Some(false),
@@ -210,6 +379,15 @@ fn parse_args() -> Result<Args, String> {
             "--reset-config" => args.overrides.reset_config = true,
             "--in-process" => args.in_process_only = true,
             "--oop" => args.oop_only = true,
+            "--stable-only" => args.stable_only = true,
+            "--all-channels" => args.all_channels = true,
+            "--channels" => {
+                let val = it.next().ok_or_else(|| {
+                    "--channels requires a channel list (stable, canary, ptb, beta, or all)"
+                        .to_string()
+                })?;
+                args.channels = Some(val);
+            }
             "--once" => args.once = true,
             "--pid" => {
                 let val = it
@@ -326,12 +504,21 @@ fn verify_binary(path: &Path) -> Result<(), String> {
         .map(|n| n.eq_ignore_ascii_case("discord_media_core.dll"))
         .unwrap_or(false);
 
+    let pdata_slice = parse_pe64_pdata(&data[..header_len]).and_then(|(_, sz, raw_off)| {
+        let end = raw_off.checked_add(sz)?;
+        data.get(raw_off..end)
+    });
+
     let t0 = Instant::now();
-    let resolved = resolve_stereo_hooks(text_bytes, text.rva);
+    let resolved = resolve_stereo_hooks_with_pdata(text_bytes, text.rva, pdata_slice);
     let scan_ms = t0.elapsed().as_millis();
     println!(
-        "  Scanned in {scan_ms} ms | capture_format offsets: sample_rate=+{:#x}, channels=+{:#x} | tap_ch=+{:#x}",
-        resolved.capture_sr_off, resolved.capture_ch_off, resolved.tap_ch_off
+        "  Scanned in {scan_ms} ms | capture_format=+({:#x}/{:#x}) | tap_ch=+({:#x}/{:#x}) | ogg_ch=+{:#x}",
+        resolved.capture_sr_off,
+        resolved.capture_ch_off,
+        resolved.tap_ch_off,
+        resolved.tap_consumer_ch_off,
+        resolved.ogg_header_ch_off
     );
 
     let mut all_ok = true;
@@ -441,7 +628,7 @@ struct TargetProcess {
     label: String,
 }
 
-fn find_phoenix_targets(args: &Args) -> Vec<TargetProcess> {
+fn find_phoenix_targets(args: &Args, filter: &ChannelFilter) -> Vec<TargetProcess> {
     if let Some(pid) = args.target_pid {
         let label = get_process_path(pid)
             .map(|p| p.display().to_string())
@@ -473,13 +660,33 @@ fn find_phoenix_targets(args: &Args) -> Vec<TargetProcess> {
             let name = utf16_z_to_string(&pe.szExeFile);
             let pid = pe.th32ProcessID;
             if !args.in_process_only && name.eq_ignore_ascii_case("discord_media.exe") {
-                targets.push(TargetProcess {
-                    pid,
-                    label: "discord_media.exe (out-of-process)".to_string(),
-                });
+                let allow = match get_process_path(pid) {
+                    Some(ref p) => {
+                        let same_launch_dir = args
+                            .launch_path
+                            .as_ref()
+                            .and_then(|lp| lp.parent())
+                            .zip(p.parent())
+                            .map(|(a, b)| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()))
+                            .unwrap_or(false);
+                        same_launch_dir || filter.matches_path(p)
+                    }
+                    None => filter.is_all(),
+                };
+                if allow {
+                    targets.push(TargetProcess {
+                        pid,
+                        label: "discord_media.exe (out-of-process)".to_string(),
+                    });
+                }
             } else if !args.oop_only && is_discord_client_exe_name(&name) {
                 if let Some(path) = get_process_path(pid) {
-                    if is_phoenix_discord_exe(&path) {
+                    let matches_launch = args
+                        .launch_path
+                        .as_ref()
+                        .map(|lp| lp.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()))
+                        .unwrap_or(false);
+                    if is_phoenix_discord_exe(&path) && (matches_launch || filter.matches_path(&path)) {
                         targets.push(TargetProcess {
                             pid,
                             label: format!("{name} (Phoenix: {})", path.display()),
@@ -760,6 +967,16 @@ fn main() {
         return;
     }
 
+    let channel_filter = if let Some(ref csv) = args.channels {
+        ChannelFilter::parse(csv)
+    } else if args.stable_only {
+        ChannelFilter::stable_only()
+    } else if args.all_channels {
+        ChannelFilter::all()
+    } else {
+        load_saved_channel_filter(&exe_dir).unwrap_or_else(ChannelFilter::all)
+    };
+
     let dll_path = exe_dir.join(HOOK_DLL_NAME);
     if !dll_path.is_file() {
         if cli_output {
@@ -831,11 +1048,11 @@ fn main() {
     let target_desc = if let Some(pid) = args.target_pid {
         format!("PID {pid}")
     } else if args.oop_only {
-        "discord_media.exe (out-of-process only)".to_string()
+        format!("discord_media.exe (channels: {})", channel_filter.to_csv())
     } else if args.in_process_only {
-        "Discord Phoenix (Stable/PTB/Canary)".to_string()
+        format!("Discord Phoenix ({})", channel_filter.to_csv())
     } else {
-        "auto (Discord Phoenix Stable/PTB/Canary + discord_media.exe)".to_string()
+        format!("Discord Phoenix [{}] + discord_media.exe", channel_filter.to_csv())
     };
 
     if cli_output {
@@ -874,7 +1091,7 @@ fn main() {
     let mut announced_wait = false;
 
     loop {
-        let targets = find_phoenix_targets(&args);
+        let targets = find_phoenix_targets(&args, &channel_filter);
         if targets.is_empty() && !announced_wait {
             if cli_output {
                 println!("Waiting for Discord Phoenix ({target_desc}) to start...");
@@ -940,6 +1157,13 @@ fn main() {
             }
             let mut cmd = Command::new(exe_dir.join("phoenix-stereo.exe"));
             cmd.current_dir(&exe_dir);
+            if let Some(ref csv) = args.channels {
+                cmd.arg("--channels").arg(csv);
+            } else if args.stable_only {
+                cmd.arg("--stable-only");
+            } else if args.all_channels {
+                cmd.arg("--all-channels");
+            }
             if cli_output {
                 cmd.arg("--console");
             } else {
@@ -966,5 +1190,43 @@ fn main() {
             750
         };
         thread::sleep(Duration::from_millis(poll_ms));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_filter_parses_and_isolates_builds() {
+        let stable_p = Path::new(r"C:\Users\u\AppData\Local\Discord\phoenix-2.0.101652\Discord.exe");
+        let canary_p = Path::new(r"C:\Users\u\AppData\Local\DiscordCanary\phoenix-2.0.101828\DiscordCanary.exe");
+        let ptb_p = Path::new(r"C:\Users\u\AppData\Local\DiscordPTB\phoenix-2.0.101505\DiscordPTB.exe");
+        let beta_p = Path::new(r"C:\Users\u\AppData\Local\DiscordPhoenix\app\Discord.exe");
+        let electron_p = Path::new(r"C:\Users\u\AppData\Local\Discord\app-1.0.9271\Discord.exe");
+
+        let only_canary = ChannelFilter::parse("canary");
+        assert_eq!(only_canary.to_csv(), "canary");
+        assert!(only_canary.matches_path(canary_p));
+        assert!(!only_canary.matches_path(stable_p));
+        assert!(!only_canary.matches_path(ptb_p));
+        assert!(!only_canary.matches_path(beta_p));
+        assert!(!only_canary.matches_path(electron_p));
+
+        let multi = ChannelFilter::parse("stable, ptb");
+        assert_eq!(multi.to_csv(), "stable,ptb");
+        assert!(multi.matches_path(stable_p));
+        assert!(multi.matches_path(ptb_p));
+        assert!(!multi.matches_path(canary_p));
+        assert!(!multi.matches_path(electron_p));
+
+        let all = ChannelFilter::parse("all");
+        assert!(all.is_all());
+        assert_eq!(all.to_csv(), "all");
+        assert!(all.matches_path(stable_p));
+        assert!(all.matches_path(canary_p));
+        assert!(all.matches_path(ptb_p));
+        assert!(all.matches_path(beta_p));
+        assert!(!all.matches_path(electron_p));
     }
 }
