@@ -12,6 +12,7 @@ pub mod opus {
     pub const OPUS_SET_COMPLEXITY: i32 = 4010;    // 0xFAA
     pub const OPUS_SET_INBAND_FEC: i32 = 4012;    // 0xFAC
     pub const OPUS_SET_DTX: i32 = 4016;           // 0xFB0
+    pub const OPUS_SET_VBR_CONSTRAINT: i32 = 4020;// 0xFB4
     pub const OPUS_SET_FORCE_CHANNELS: i32 = 4022;// 0xFB6
     pub const OPUS_SET_SIGNAL: i32 = 4024;        // 0xFB8
     pub const OPUS_SET_LSB_DEPTH: i32 = 4036;     // 0xFC4
@@ -22,8 +23,10 @@ pub mod opus {
     pub const OPUS_SIGNAL_MUSIC: usize = 3002;
     pub const MODE_CELT_ONLY: usize = 1002;
     pub const OPUS_APPLICATION_AUDIO: i32 = 2049;
-    /// Fixed maximum Opus stereo bitrate (510 kbps).
-    pub const FIXED_BITRATE_BPS: u32 = 510_000;
+    /// Default voice call stereo bitrate in kbps (`320` avoids 510k MTU/jitter dropouts; `0` = Auto).
+    pub const DEFAULT_BITRATE_KBPS: u16 = 320;
+    /// Maximum Opus stereo bitrate in kbps.
+    pub const MAX_BITRATE_KBPS: u16 = 510;
 }
 
 /// Minimal x86_64 instruction-length decoder (covering MSVC/LLVM Rust prologues).
@@ -1060,6 +1063,9 @@ impl AudioProfile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StereoConfig {
     pub enabled: bool,
+    /// Target Opus bitrate in kbps for voice calls: `0` = Auto (follow Discord channel slider),
+    /// otherwise manual `64..=510` (default `320`).
+    pub bitrate_kbps: u16,
     /// Built-in microphone volume boost/cut in dB (-12..=+30, default 0 dB).
     pub gain_db: i16,
     /// Remembered gain level for the global `Alt+Shift+B` boost hotkey (default +12 dB).
@@ -1123,6 +1129,7 @@ impl Default for StereoConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            bitrate_kbps: opus::DEFAULT_BITRATE_KBPS,
             gain_db: 0,
             boost_hotkey_db: 12,
             stereo_width: 100,
@@ -1141,7 +1148,7 @@ impl Default for StereoConfig {
             music_signal: true,
             fullband: true,
             disable_dtx: true,
-            complexity: 10,
+            complexity: 8,
             lsb_depth: 24,
             apm_stereo_guard: true,
             mic_test_stereo: true,
@@ -1160,8 +1167,9 @@ impl StereoConfig {
     pub fn to_ini(&self) -> String {
         format!(
             "# Discord Phoenix Stereo Configuration (by 99f9 - https://github.com/99f9)\n\
-             # Opus bitrate is fixed at 510000 bps (510 kbps)\n\
+             # bitrate_kbps: 0 = Auto (follow Discord channel slider), or 64..=510 (default 320)\n\
              enabled={}\n\
+             bitrate_kbps={}\n\
              gain_db={}\n\
              boost_hotkey_db={}\n\
              stereo_width={}\n\
@@ -1192,6 +1200,11 @@ impl StereoConfig {
              ui_offset_y={}\n\
              verbose_stats={}\n",
             self.enabled,
+            if self.bitrate_kbps == 0 {
+                0
+            } else {
+                self.bitrate_kbps.clamp(64, opus::MAX_BITRATE_KBPS)
+            },
             self.gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB),
             self.boost_hotkey_db.clamp(1, MAX_GAIN_DB),
             self.stereo_width.min(200),
@@ -1225,6 +1238,7 @@ impl StereoConfig {
     }
 
     pub fn from_ini(text: &str) -> Self {
+        let text = text.trim_start_matches('\u{feff}');
         let mut cfg = Self::default();
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -1237,6 +1251,17 @@ impl StereoConfig {
                 let as_bool = matches!(val, "1" | "true" | "yes" | "on");
                 match key {
                     "enabled" => cfg.enabled = as_bool,
+                    "bitrate_kbps" => {
+                        if val.eq_ignore_ascii_case("auto") {
+                            cfg.bitrate_kbps = 0;
+                        } else if let Ok(n) = val.parse::<u16>() {
+                            cfg.bitrate_kbps = if n == 0 {
+                                0
+                            } else {
+                                n.clamp(64, opus::MAX_BITRATE_KBPS)
+                            };
+                        }
+                    }
                     "gain_db" => {
                         if let Ok(n) = val.parse::<i16>() {
                             cfg.gain_db = n.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
@@ -1531,6 +1556,7 @@ mod tests {
     fn config_ini_round_trip() {
         let cfg = StereoConfig {
             enabled: true,
+            bitrate_kbps: 256,
             gain_db: 12,
             boost_hotkey_db: 18,
             stereo_width: 145,

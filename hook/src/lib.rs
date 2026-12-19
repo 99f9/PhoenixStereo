@@ -56,6 +56,8 @@ struct HotConfig {
     complexity: u8,
     lsb_depth: u8,
     voice_msg_bitrate_kbps: u16,
+    /// `0` = Auto (follow Discord voice channel bitrate slider), or `64..=510`.
+    bitrate_kbps: u16,
 }
 
 impl HotConfig {
@@ -74,6 +76,12 @@ impl HotConfig {
         bits |= ((cfg.complexity.min(10) as u64) & 0xFF) << 8;
         bits |= ((cfg.lsb_depth.clamp(8, 24) as u64) & 0xFF) << 16;
         bits |= ((cfg.voice_msg_bitrate_kbps.clamp(64, 510) as u64) & 0x3FF) << 26;
+        let mic_kbps = if cfg.bitrate_kbps == 0 {
+            0u64
+        } else {
+            cfg.bitrate_kbps.clamp(64, 510) as u64
+        };
+        bits |= (mic_kbps & 0x3FF) << 36;
         bits
     }
 
@@ -82,6 +90,7 @@ impl HotConfig {
         let bits = HOT_CFG.load(Ordering::Relaxed);
         let locked = CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed);
         let raw_vm_kbps = ((bits >> 26) & 0x3FF) as u16;
+        let raw_mic_kbps = ((bits >> 36) & 0x3FF) as u16;
         Self {
             enabled: ((bits & (1 << 0)) != 0) && !locked,
             cbr: (bits & (1 << 1)) != 0,
@@ -96,6 +105,11 @@ impl HotConfig {
             complexity: ((bits >> 8) & 0xFF) as u8,
             lsb_depth: ((bits >> 16) & 0xFF) as u8,
             voice_msg_bitrate_kbps: if raw_vm_kbps >= 64 { raw_vm_kbps } else { 128 },
+            bitrate_kbps: if raw_mic_kbps == 0 {
+                0
+            } else {
+                raw_mic_kbps.clamp(64, 510)
+            },
         }
     }
 
@@ -107,6 +121,17 @@ impl HotConfig {
     #[inline]
     fn voice_msg_bitrate_bps(self) -> usize {
         (self.voice_msg_bitrate_kbps.clamp(64, 510) as usize) * 1000
+    }
+
+    #[inline]
+    fn effective_mic_bitrate_bps(self) -> usize {
+        if !self.enabled || self.bitrate_kbps == 0 {
+            LAST_DISCORD_BITRATE_BPS
+                .load(Ordering::Acquire)
+                .clamp(6_000, 512_000)
+        } else {
+            (self.bitrate_kbps.clamp(64, 510) as usize) * 1000
+        }
     }
 }
 
@@ -163,8 +188,13 @@ static PENDING_FORCED_MIC_ENCODER: AtomicU32 = AtomicU32::new(0);
 // Config generation counter for lock-free live mid-call Opus CTL updates on the audio thread
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
 static LAST_APPLIED_GEN: AtomicU64 = AtomicU64::new(0);
-// Default packed bits: all audio toggles on, mic_test_stereo=1, voice_msg_stereo=1@128k, complexity=10, lsb_depth=24
-static HOT_CFG: AtomicU64 = AtomicU64::new(0x0002_0318_0A7F);
+// Default packed bits: all audio toggles on, mic_test_stereo=1, voice_msg_stereo=1@128k, bitrate=320k, complexity=8, lsb_depth=24
+static HOT_CFG: AtomicU64 = AtomicU64::new(
+    0x7F | (8u64 << 8) | (24u64 << 16) | (1u64 << 24) | (1u64 << 25) | (128u64 << 26) | (320u64 << 36),
+);
+static LAST_DISCORD_BITRATE_BPS: AtomicUsize = AtomicUsize::new(64_000);
+static LOGGED_FIRST_FRAME_ENC: AtomicUsize = AtomicUsize::new(0);
+static ENCODE_ERR_LOGGED: AtomicU32 = AtomicU32::new(0);
 // Lock-free linear gain multiplier for built-in dB volume booster (1.0 = 0 dB)
 static GAIN_MULT_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 static LAST_APPLIED_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
@@ -430,6 +460,7 @@ pub(crate) fn update_config(cfg: StereoConfig) {
     let lock = CONFIG_CACHE.get_or_init(|| Mutex::new(cfg.clone()));
     if let Ok(mut guard) = lock.lock() {
         changed_ctl = guard.enabled != cfg.enabled
+            || guard.bitrate_kbps != cfg.bitrate_kbps
             || guard.cbr != cfg.cbr
             || guard.force_celt != cfg.force_celt
             || guard.music_signal != cfg.music_signal
@@ -462,10 +493,17 @@ pub(crate) fn update_config(cfg: StereoConfig) {
         CONFIG_GEN.fetch_add(1, Ordering::Release);
     }
     if changed_ctl || changed_gain {
+        let br_str = if cfg.bitrate_kbps == 0 {
+            format!(
+                "auto({}k)",
+                LAST_DISCORD_BITRATE_BPS.load(Ordering::Relaxed) / 1000
+            )
+        } else {
+            format!("{}k", cfg.bitrate_kbps)
+        };
         log_line(&format!(
-            "UI config updated: enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} dtx_off={} c={} lsb={} apm_guard={}",
+            "UI config updated: enabled={} bitrate={br_str} gain={:+}dB cbr={} celt={} music={} fullband={} dtx_off={} c={} lsb={} apm_guard={}",
             cfg.enabled,
-            opus::FIXED_BITRATE_BPS,
             cfg.gain_db,
             cfg.cbr,
             cfg.force_celt,
@@ -717,6 +755,7 @@ pub(crate) fn read_telemetry() -> ui::TelemetrySnapshot {
         waiting_media: WAITING_FOR_MEDIA.load(Ordering::Relaxed),
         hook_conflict: HOOK_CONFLICT.load(Ordering::Relaxed),
         encoder_epoch: ENCODER_EPOCH.load(Ordering::Acquire),
+        discord_bitrate_kbps: (LAST_DISCORD_BITRATE_BPS.load(Ordering::Relaxed) / 1000) as u32,
         wasapi: wasapi::snapshot(),
     }
 }
@@ -802,15 +841,14 @@ unsafe fn apply_opus_ctls(ctl: FnOpusEncoderCtl, st: *mut c_void, cfg: &HotConfi
     let force_ch = if cfg.enabled { 2 } else { opus::OPUS_AUTO };
     let r_ch = unsafe { ctl(st, opus::OPUS_SET_FORCE_CHANNELS, force_ch, 0) };
 
-    let br = if cfg.enabled {
-        opus::FIXED_BITRATE_BPS as usize
-    } else {
-        64_000
-    };
+    let br = cfg.effective_mic_bitrate_bps();
     let r_br = unsafe { ctl(st, opus::OPUS_SET_BITRATE, br, 0) };
 
     let vbr = if cfg.enabled && cfg.cbr { 0 } else { 1 };
     let r_vbr = unsafe { ctl(st, opus::OPUS_SET_VBR, vbr, 0) };
+    // Enforce Constrained VBR when VBR is active to stop wild bitrate swings and jitter spikes.
+    let cvbr = if vbr == 1 { 1 } else { 0 };
+    let r_cvbr = unsafe { ctl(st, opus::OPUS_SET_VBR_CONSTRAINT, cvbr, 0) };
 
     let mode = if cfg.enabled && cfg.force_celt {
         opus::MODE_CELT_ONLY
@@ -843,11 +881,12 @@ unsafe fn apply_opus_ctls(ctl: FnOpusEncoderCtl, st: *mut c_void, cfg: &HotConfi
     let r_lsb = unsafe { ctl(st, opus::OPUS_SET_LSB_DEPTH, lsb, 0) };
 
     let fec = if cfg.enabled && cfg.force_celt { 0 } else { 1 };
-    let _ = unsafe { ctl(st, opus::OPUS_SET_INBAND_FEC, fec, 0) };
+    let r_fec = unsafe { ctl(st, opus::OPUS_SET_INBAND_FEC, fec, 0) };
 
     format!(
-        "force_ch={}({r_ch}) bitrate={br}({r_br}) cbr={}({r_vbr}) celt={}({r_mode}) music={}({r_sig}) fullband={}({r_bw1},{r_bw2}) dtx={dtx}({r_dtx}) comp={comp}({r_comp}) lsb={lsb}({r_lsb})",
+        "force_ch={}({r_ch}) bitrate={br}{}({r_br}) cbr={}({r_vbr}) cvbr={cvbr}({r_cvbr}) celt={}({r_mode}) music={}({r_sig}) fullband={}({r_bw1},{r_bw2}) dtx={dtx}({r_dtx}) fec={fec}({r_fec}) comp={comp}({r_comp}) lsb={lsb}({r_lsb})",
         if cfg.enabled { "2" } else { "auto" },
+        if cfg.enabled && cfg.bitrate_kbps == 0 { "[auto]" } else { "" },
         if vbr == 0 { 1 } else { 0 },
         if mode == opus::MODE_CELT_ONLY { 1 } else { 0 },
         if sig == opus::OPUS_SIGNAL_MUSIC { 1 } else { 0 },
@@ -875,9 +914,14 @@ unsafe extern "C" fn detour_conn_set_codecs(
         if prev != 1 {
             unsafe { *stereo_ptr = 1 };
             PENDING_FORCED_MIC_ENCODER.store(1, Ordering::Release);
+            let br_str = if cfg.bitrate_kbps == 0 {
+                "auto".to_string()
+            } else {
+                format!("{}k", cfg.bitrate_kbps)
+            };
             log_line(&format!(
-                "Conn::set_codecs: forced stereo_send {prev} -> 1 (bitrate={} cbr={} celt={})",
-                opus::FIXED_BITRATE_BPS, cfg.cbr, cfg.force_celt
+                "Conn::set_codecs: forced stereo_send {prev} -> 1 (bitrate={br_str} cbr={} celt={})",
+                cfg.cbr, cfg.force_celt
             ));
         } else {
             log_line("Conn::set_codecs: stereo_send already 1");
@@ -989,42 +1033,53 @@ unsafe extern "C" fn detour_opus_encoder_ctl(
         return unsafe { orig_ctl(st, request, arg1, arg2) };
     }
 
-    if hot.enabled && is_tracked_stereo_encoder(st) {
-        match request {
-            opus::OPUS_SET_BITRATE => {
-                let target = opus::FIXED_BITRATE_BPS as usize;
-                if arg1 != target {
-                    log_line(&format!(
-                        "opus_encoder_ctl: override OPUS_SET_BITRATE {arg1} -> {target}"
-                    ));
-                    arg1 = target;
+    if is_tracked_stereo_encoder(st) {
+        if request == opus::OPUS_SET_BITRATE && (6_000..=512_000).contains(&arg1) {
+            LAST_DISCORD_BITRATE_BPS.store(arg1, Ordering::Release);
+        }
+        if hot.enabled {
+            match request {
+                opus::OPUS_SET_BITRATE if hot.bitrate_kbps > 0 => {
+                    let target = (hot.bitrate_kbps.clamp(64, 510) as usize) * 1000;
+                    if arg1 != target {
+                        log_line(&format!(
+                            "opus_encoder_ctl: override OPUS_SET_BITRATE {arg1} -> {target}"
+                        ));
+                        arg1 = target;
+                    }
                 }
+                opus::OPUS_SET_VBR if hot.cbr => {
+                    arg1 = 0;
+                }
+                opus::OPUS_SET_VBR_CONSTRAINT => {
+                    arg1 = if hot.cbr { 0 } else { 1 };
+                }
+                opus::OPUS_SET_DTX if hot.disable_dtx => {
+                    arg1 = 0;
+                }
+                opus::OPUS_SET_FORCE_CHANNELS => {
+                    arg1 = 2;
+                }
+                opus::OPUS_SET_FORCE_MODE if hot.force_celt => {
+                    arg1 = opus::MODE_CELT_ONLY;
+                }
+                opus::OPUS_SET_SIGNAL if hot.music_signal => {
+                    arg1 = opus::OPUS_SIGNAL_MUSIC;
+                }
+                opus::OPUS_SET_MAX_BANDWIDTH | opus::OPUS_SET_BANDWIDTH if hot.fullband => {
+                    arg1 = opus::OPUS_BANDWIDTH_FULLBAND;
+                }
+                opus::OPUS_SET_COMPLEXITY => {
+                    arg1 = hot.complexity.min(10) as usize;
+                }
+                opus::OPUS_SET_LSB_DEPTH => {
+                    arg1 = hot.lsb_depth.clamp(8, 24) as usize;
+                }
+                opus::OPUS_SET_INBAND_FEC => {
+                    arg1 = if hot.force_celt { 0 } else { 1 };
+                }
+                _ => {}
             }
-            opus::OPUS_SET_VBR if hot.cbr => {
-                arg1 = 0;
-            }
-            opus::OPUS_SET_DTX if hot.disable_dtx => {
-                arg1 = 0;
-            }
-            opus::OPUS_SET_FORCE_CHANNELS => {
-                arg1 = 2;
-            }
-            opus::OPUS_SET_FORCE_MODE if hot.force_celt => {
-                arg1 = opus::MODE_CELT_ONLY;
-            }
-            opus::OPUS_SET_SIGNAL if hot.music_signal => {
-                arg1 = opus::OPUS_SIGNAL_MUSIC;
-            }
-            opus::OPUS_SET_MAX_BANDWIDTH | opus::OPUS_SET_BANDWIDTH if hot.fullband => {
-                arg1 = opus::OPUS_BANDWIDTH_FULLBAND;
-            }
-            opus::OPUS_SET_COMPLEXITY => {
-                arg1 = hot.complexity.min(10) as usize;
-            }
-            opus::OPUS_SET_LSB_DEPTH => {
-                arg1 = hot.lsb_depth.clamp(8, 24) as usize;
-            }
-            _ => {}
         }
     }
 
@@ -1341,6 +1396,22 @@ unsafe extern "C" fn detour_opus_encode_float(
     }
 
     let nbytes = unsafe { orig(st, effective_pcm, frame_size, data, max_data_bytes) };
+
+    if tracked {
+        let st_addr = st as usize;
+        if LOGGED_FIRST_FRAME_ENC.swap(st_addr, Ordering::AcqRel) != st_addr {
+            log_line(&format!(
+                "opus_encode_float [first]: st={st:?} frame={frame_size} max_data_bytes={max_data_bytes} bytes={nbytes} target_br={}k",
+                hot.effective_mic_bitrate_bps() / 1000
+            ));
+        }
+        if nbytes < 0 && ENCODE_ERR_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+            log_line(&format!(
+                "WARN: opus_encode_float returned {nbytes} (frame={frame_size} max_data_bytes={max_data_bytes} target_br={}k)",
+                hot.effective_mic_bitrate_bps() / 1000
+            ));
+        }
+    }
 
     if tracked && nbytes > 0 && !data.is_null() {
         let now = unsafe { GetTickCount64() };
@@ -1849,11 +1920,15 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     rotate_log_if_large();
 
     let cfg = reload_config(true);
+    let br_str = if cfg.bitrate_kbps == 0 {
+        "auto".to_string()
+    } else {
+        format!("{}k", cfg.bitrate_kbps)
+    };
     log_line(&format!(
-        "=== phoenix_stereo_hook v{} initialized (by 99f9 - https://github.com/99f9) | enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} disable_dtx={} comp={} lsb={} ui={} ===",
+        "=== phoenix_stereo_hook v{} initialized (by 99f9 - https://github.com/99f9) | enabled={} bitrate={br_str} gain={:+}dB cbr={} celt={} music={} fullband={} disable_dtx={} comp={} lsb={} ui={} ===",
         updater::APP_VERSION,
         cfg.enabled,
-        opus::FIXED_BITRATE_BPS,
         cfg.gain_db,
         cfg.cbr,
         cfg.force_celt,

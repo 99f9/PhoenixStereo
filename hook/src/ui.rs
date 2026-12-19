@@ -44,6 +44,7 @@ pub struct TelemetrySnapshot {
     pub waiting_media: bool,
     pub hook_conflict: bool,
     pub encoder_epoch: u64,
+    pub discord_bitrate_kbps: u32,
     pub wasapi: WasapiMicInfo,
 }
 
@@ -110,8 +111,11 @@ const HAAS_LABELS: [&str; 5] = ["Off", "4ms", "8ms", "12ms", "18ms"];
 const GATE_PRESETS: [i16; 5] = [GATE_OFF_DB, -50, -42, -34, -26];
 const GATE_LABELS: [&str; 5] = ["Off", "-50", "-42", "-34", "-26"];
 
+const BITRATE_PRESETS: [u16; 6] = [0, 128, 192, 256, 320, 510];
+const BITRATE_LABELS: [&str; 6] = ["Auto", "128k", "192k", "256k", "320k", "510k"];
+
 const TOGGLE_LABELS: [&str; 9] = [
-    "CBR (Constant Bitrate)",
+    "CBR (OFF = Constrained VBR)",
     "Force CELT Only",
     "Music Signal Tuning",
     "Fullband (20 kHz)",
@@ -186,6 +190,7 @@ enum HitZone {
     // Sliders
     Slider(SliderKind),
     // Codec tab
+    BitratePreset(usize),
     CodecToggle(usize),
     OpenSoundBtn,
     CheckUpdateBtn,
@@ -636,19 +641,28 @@ impl UiState {
                 }
             }
             Tab::Codec => {
+                // Voice Bitrate preset pills (y = 194..216)
+                let bw = 44;
+                let bgap = 4;
+                for i in 0..BITRATE_PRESETS.len() {
+                    let bx = 18 + (i as i32) * (bw + bgap);
+                    if in_rect(lx, ly, bx, 194, bx + bw, 216) {
+                        return HitZone::BitratePreset(i);
+                    }
+                }
                 for i in 0..TOGGLE_LABELS.len() {
-                    let ry = 173 + (i as i32) * 19;
-                    if in_rect(lx, ly, 12, ry, 308, ry + 19) {
+                    let ry = 230 + (i as i32) * 18;
+                    if in_rect(lx, ly, 12, ry, 308, ry + 18) {
                         return HitZone::CodecToggle(i);
                     }
                 }
-                if in_rect(lx, ly, 20, 382, 156, 408) {
+                if in_rect(lx, ly, 18, 406, 108, 432) {
                     return HitZone::OpenSoundBtn;
                 }
-                if in_rect(lx, ly, 164, 382, 300, 408) {
+                if in_rect(lx, ly, 114, 406, 204, 432) {
                     return HitZone::WasapiRecheck;
                 }
-                if in_rect(lx, ly, 20, 416, 300, 442) {
+                if in_rect(lx, ly, 210, 406, 302, 432) {
                     return HitZone::CheckUpdateBtn;
                 }
             }
@@ -1157,6 +1171,21 @@ impl UiState {
                     unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
                 }
             }
+            HitZone::BitratePreset(idx) => {
+                if let Some(&kbps) = BITRATE_PRESETS.get(idx) {
+                    self.cfg.bitrate_kbps = kbps;
+                    self.commit_config();
+                    if kbps == 0 {
+                        self.show_toast("Voice Bitrate: Auto (follows Discord slider)");
+                    } else {
+                        self.show_toast(format!(
+                            "Voice Bitrate: {kbps} kbps (~{}k wire, live)",
+                            kbps + 25
+                        ));
+                    }
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
             HitZone::CodecToggle(idx) => {
                 match idx {
                     0 => self.cfg.cbr = !self.cfg.cbr,
@@ -1168,7 +1197,7 @@ impl UiState {
                         let is_max = self.cfg.complexity == 10 && self.cfg.lsb_depth == 24;
                         if is_max {
                             self.cfg.complexity = 8;
-                            self.cfg.lsb_depth = 16;
+                            self.cfg.lsb_depth = 24;
                         } else {
                             self.cfg.complexity = 10;
                             self.cfg.lsb_depth = 24;
@@ -1308,8 +1337,10 @@ impl UiState {
             format!("STEREO · {:+}dB", self.cfg.gain_db)
         } else if self.telemetry.active && self.telemetry.bitrate_kbps > 0 {
             format!("STEREO · {}k", self.telemetry.bitrate_kbps)
+        } else if self.cfg.bitrate_kbps == 0 {
+            "STEREO · AUTO".to_string()
         } else {
-            "STEREO · 510k".to_string()
+            format!("STEREO · {}k", self.cfg.bitrate_kbps)
         };
         unsafe {
             draw_text(
@@ -2301,13 +2332,24 @@ impl UiState {
                 COL_BRIGHT,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            let sub_line = if self.master_dirty {
+                "Rejoin voice channel to apply".to_string()
+            } else if self.cfg.bitrate_kbps == 0 {
+                format!(
+                    "2ch Auto ({}k) {} pipeline",
+                    self.telemetry.discord_bitrate_kbps,
+                    if self.cfg.cbr { "CBR" } else { "CVBR" }
+                )
+            } else {
+                format!(
+                    "2ch {} kbps {} pipeline",
+                    self.cfg.bitrate_kbps,
+                    if self.cfg.cbr { "CBR" } else { "CVBR" }
+                )
+            };
             draw_text(
                 dc,
-                if self.master_dirty {
-                    "Rejoin voice channel to apply"
-                } else {
-                    "2ch 510 kbps CELT pipeline"
-                },
+                &sub_line,
                 self.s(22),
                 self.s(189),
                 self.s(244),
@@ -3029,14 +3071,93 @@ impl UiState {
     }
 
     unsafe fn paint_tab_codec(&self, dc: HDC) {
-        // --- 9 Opus, APM, Mic Test & Voice Msg Toggles Card (y = 170..346) ---
+        // --- Voice Bitrate Card (y = 170..222) ---
+        let br_right = if self.cfg.bitrate_kbps == 0 {
+            format!("Auto ({}k)", self.telemetry.discord_bitrate_kbps)
+        } else {
+            format!("{}k (~{}k wire)", self.cfg.bitrate_kbps, self.cfg.bitrate_kbps + 25)
+        };
         unsafe {
             fill_round_rect(
                 dc,
                 self.s(12),
                 self.s(170),
                 self.s(308),
-                self.s(346),
+                self.s(222),
+                self.s(8),
+                COL_SURFACE,
+                COL_BORDER,
+            );
+            draw_text(
+                dc,
+                "Voice Bitrate",
+                self.s(20),
+                self.s(174),
+                self.s(146),
+                self.s(190),
+                self.fonts.bold,
+                COL_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                &br_right,
+                self.s(148),
+                self.s(174),
+                self.s(300),
+                self.s(190),
+                self.fonts.mono_tiny,
+                COL_SKY,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let bw = 44;
+            let bgap = 4;
+            for (i, (&kbps, &lbl)) in BITRATE_PRESETS.iter().zip(BITRATE_LABELS.iter()).enumerate()
+            {
+                let bx = 18 + (i as i32) * (bw + bgap);
+                let active = self.cfg.bitrate_kbps == kbps;
+                let hov = self.hover == HitZone::BitratePreset(i);
+                let bg = if active {
+                    COL_SKY
+                } else if hov {
+                    COL_HOVER
+                } else {
+                    COL_INSET
+                };
+                let bdr = if active || hov { COL_SKY } else { COL_BORDER };
+                let fg = if active { COL_INSET } else { COL_TEXT };
+                fill_round_rect(
+                    dc,
+                    self.s(bx),
+                    self.s(194),
+                    self.s(bx + bw),
+                    self.s(216),
+                    self.s(5),
+                    bg,
+                    bdr,
+                );
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(bx),
+                    self.s(194),
+                    self.s(bx + bw),
+                    self.s(216),
+                    self.fonts.mono_tiny,
+                    fg,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- 9 Opus, APM, Mic Test & Voice Msg Toggles Card (y = 228..394) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(228),
+                self.s(308),
+                self.s(394),
                 self.s(8),
                 COL_SURFACE,
                 COL_BORDER,
@@ -3055,7 +3176,7 @@ impl UiState {
         ];
         let vm_tag = format!("{}k", self.cfg.voice_msg_bitrate_kbps);
         for (i, (&lbl, &on)) in TOGGLE_LABELS.iter().zip(values.iter()).enumerate() {
-            let ry = 173 + (i as i32) * 19;
+            let ry = 230 + (i as i32) * 18;
             if self.hover == HitZone::CodecToggle(i) {
                 unsafe {
                     fill_round_rect(
@@ -3063,7 +3184,7 @@ impl UiState {
                         self.s(15),
                         self.s(ry),
                         self.s(305),
-                        self.s(ry + 19),
+                        self.s(ry + 18),
                         self.s(4),
                         COL_HOVER,
                         COL_HOVER,
@@ -3072,6 +3193,10 @@ impl UiState {
             }
             let status_txt = if i == 8 && on {
                 vm_tag.as_str()
+            } else if i == 0 && !on {
+                "CVBR"
+            } else if i == 5 && !on {
+                "C8"
             } else if on {
                 "ON"
             } else {
@@ -3081,7 +3206,7 @@ impl UiState {
                 fill_circle(
                     dc,
                     self.s(21),
-                    self.s(ry + 7),
+                    self.s(ry + 6),
                     self.s(5),
                     if on { COL_LIME } else { COL_SUBTLE },
                 );
@@ -3091,7 +3216,7 @@ impl UiState {
                     self.s(34),
                     self.s(ry),
                     self.s(252),
-                    self.s(ry + 19),
+                    self.s(ry + 18),
                     self.fonts.reg,
                     if on { COL_BRIGHT } else { COL_MUTED },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -3102,7 +3227,7 @@ impl UiState {
                     self.s(258),
                     self.s(ry),
                     self.s(300),
-                    self.s(ry + 19),
+                    self.s(ry + 18),
                     self.fonts.mono_tiny,
                     if on { COL_SKY } else { COL_SUBTLE },
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -3110,49 +3235,38 @@ impl UiState {
             }
         }
 
-        // --- Setup & Updates Card (y = 354..468) ---
+        // --- Setup & Updates Card (y = 400..468) ---
         let (checking, _, _, _, _, upd_msg) = crate::update_status_snapshot();
         unsafe {
             fill_round_rect(
                 dc,
                 self.s(12),
-                self.s(354),
+                self.s(400),
                 self.s(308),
                 self.s(468),
                 self.s(8),
                 COL_SURFACE,
                 COL_BORDER,
             );
-            draw_text(
-                dc,
-                "Audio Setup & Updates",
-                self.s(20),
-                self.s(358),
-                self.s(300),
-                self.s(376),
-                self.fonts.bold,
-                COL_BRIGHT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
 
             let snd_hov = self.hover == HitZone::OpenSoundBtn;
             fill_round_rect(
                 dc,
-                self.s(20),
-                self.s(382),
-                self.s(156),
-                self.s(408),
+                self.s(18),
+                self.s(406),
+                self.s(108),
+                self.s(432),
                 self.s(6),
                 if snd_hov { COL_HOVER } else { COL_INSET },
                 if snd_hov { COL_SKY } else { COL_BORDER },
             );
             draw_text(
                 dc,
-                "Sound Settings",
-                self.s(20),
-                self.s(382),
-                self.s(156),
-                self.s(408),
+                "Sound",
+                self.s(18),
+                self.s(406),
+                self.s(108),
+                self.s(432),
                 self.fonts.bold,
                 COL_TEXT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -3161,10 +3275,10 @@ impl UiState {
             let chk_mic_hov = self.hover == HitZone::WasapiRecheck;
             fill_round_rect(
                 dc,
-                self.s(164),
-                self.s(382),
-                self.s(300),
-                self.s(408),
+                self.s(114),
+                self.s(406),
+                self.s(204),
+                self.s(432),
                 self.s(6),
                 if chk_mic_hov { COL_HOVER } else { COL_INSET },
                 if chk_mic_hov { COL_SKY } else { COL_BORDER },
@@ -3172,10 +3286,10 @@ impl UiState {
             draw_text(
                 dc,
                 "Recheck Mic",
-                self.s(164),
-                self.s(382),
-                self.s(300),
-                self.s(408),
+                self.s(114),
+                self.s(406),
+                self.s(204),
+                self.s(432),
                 self.fonts.bold,
                 COL_TEXT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -3184,42 +3298,38 @@ impl UiState {
             let upd_hov = self.hover == HitZone::CheckUpdateBtn;
             fill_round_rect(
                 dc,
-                self.s(20),
-                self.s(416),
-                self.s(300),
-                self.s(442),
+                self.s(210),
+                self.s(406),
+                self.s(302),
+                self.s(432),
                 self.s(6),
                 if upd_hov { COL_HOVER } else { COL_INSET },
                 if upd_hov { COL_SKY } else { COL_BORDER },
             );
             draw_text(
                 dc,
-                if checking {
-                    "Checking GitHub..."
-                } else {
-                    "Check for Updates"
-                },
-                self.s(20),
-                self.s(416),
-                self.s(300),
-                self.s(442),
+                if checking { "Checking..." } else { "Updates" },
+                self.s(210),
+                self.s(406),
+                self.s(302),
+                self.s(432),
                 self.fonts.bold,
                 COL_BRIGHT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             let st_txt = if upd_msg.is_empty() {
-                format!("Installed v{}", updater::APP_VERSION)
+                format!("Installed v{} · Right-click bitrate for finer steps", updater::APP_VERSION)
             } else {
                 upd_msg
             };
             draw_text(
                 dc,
                 &st_txt,
-                self.s(20),
-                self.s(446),
-                self.s(300),
-                self.s(464),
+                self.s(18),
+                self.s(440),
+                self.s(302),
+                self.s(462),
                 self.fonts.tiny,
                 COL_MUTED,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -3674,7 +3784,31 @@ unsafe extern "system" fn wnd_proc(
                 let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let lx = state.to_logical(px);
                 let ly = state.to_logical(py);
-                if state.hit_test(lx, ly) == HitZone::CodecToggle(8) {
+                let hit = state.hit_test(lx, ly);
+                if matches!(hit, HitZone::BitratePreset(_)) {
+                    state.cfg.bitrate_kbps = match state.cfg.bitrate_kbps {
+                        0 => 64,
+                        1..=79 => 96,
+                        80..=111 => 128,
+                        112..=159 => 192,
+                        160..=223 => 256,
+                        224..=287 => 320,
+                        288..=351 => 384,
+                        352..=447 => 510,
+                        _ => 0,
+                    };
+                    state.commit_config();
+                    if state.cfg.bitrate_kbps == 0 {
+                        state.show_toast("Voice Bitrate: Auto (Discord slider)");
+                    } else {
+                        state.show_toast(format!(
+                            "Voice Bitrate: {} kbps (~{}k wire)",
+                            state.cfg.bitrate_kbps,
+                            state.cfg.bitrate_kbps + 25
+                        ));
+                    }
+                    unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                } else if hit == HitZone::CodecToggle(8) {
                     state.cfg.voice_msg_bitrate_kbps = match state.cfg.voice_msg_bitrate_kbps {
                         ..=95 => 128,
                         96..=191 => 256,

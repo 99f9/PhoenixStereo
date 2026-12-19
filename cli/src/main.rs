@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use phoenix_stereo_shared::{
-    calc_stolen_len, opus, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
+    calc_stolen_len, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
     updater::{self, UpdateCheckResult},
     StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
 };
@@ -164,6 +164,7 @@ fn load_saved_channel_filter(exe_dir: &Path) -> Option<ChannelFilter> {
 /// Explicit CLI overrides so saved in-app UI settings / drag position persist across runs.
 #[derive(Default)]
 struct ConfigOverrides {
+    bitrate_kbps: Option<u16>,
     gain_db: Option<i16>,
     cbr: Option<bool>,
     force_celt: Option<bool>,
@@ -184,6 +185,9 @@ struct ConfigOverrides {
 
 impl ConfigOverrides {
     fn apply(&self, cfg: &mut StereoConfig) {
+        if let Some(v) = self.bitrate_kbps {
+            cfg.bitrate_kbps = v;
+        }
         if let Some(v) = self.gain_db {
             cfg.gain_db = v;
         }
@@ -271,7 +275,7 @@ fn attach_cli_console(alloc_if_missing: bool) -> bool {
 fn print_help() {
     println!(
         "Discord Phoenix Stereo Enabler v{} — by 99f9 (https://github.com/99f9/PhoenixStereo)\n\
-         True 2-channel 510 kbps stereo microphone, built-in dB volume booster, and Tokyo-Night\n\
+         True 2-channel stereo microphone (Auto / 64-510 kbps), built-in dB volume booster, and Tokyo-Night\n\
          docked overlay UI for Discord Phoenix (zero disk patching, silent auto-start).\n\n\
          USAGE:\n\
            phoenix-stereo.exe [OPTIONS]\n\n\
@@ -284,13 +288,14 @@ fn print_help() {
            --verify <PATH>     Offline dry-run: verify all 17 hooks against Discord.exe / discord_media_core.dll\n\
            --check-update      Check GitHub (99f9/PhoenixStereo) for a newer release\n\n\
          AUDIO OPTIONS:\n\
+           --bitrate <auto|64-510> Voice call Opus bitrate in kbps, or 'auto' for Discord slider (default: 320)\n\
            --gain <dB>         Built-in mic volume boost/cut in dB (-12..=+30, default: 0)\n\
-           --vbr               Keep Opus VBR instead of forcing CBR\n\
+           --vbr               Use Constrained Opus VBR instead of forcing CBR\n\
            --no-celt           Do not force MODE_CELT_ONLY (let Opus pick SILK/Hybrid/CELT)\n\
            --no-music          Do not set OPUS_SIGNAL_MUSIC\n\
            --no-fullband       Do not force 20 kHz fullband bandwidth\n\
            --allow-dtx         Keep Opus DTX enabled (default forces DTX off)\n\
-           --complexity <0-10> Opus encoder complexity (default: 10)\n\
+           --complexity <0-10> Opus encoder complexity (default: 8)\n\
            --lsb-depth <8-24>  PCM input precision hint in bits (default: 24)\n\
            --no-apm-guard      Disable automatic stereo recovery if APM/Krisp collapses L/R\n\
            --no-mic-test-stereo  Disable true 2ch stereo in Settings -> Mic Test\n\
@@ -350,6 +355,22 @@ fn parse_args() -> Result<Args, String> {
             "--check-update" => args.check_update = true,
             "--console" | "--cli" => args.console_mode = true,
             "--silent" | "--background" | "--autostart" => args.silent_mode = true,
+            "--bitrate" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--bitrate requires 'auto' or 64..=510 (kbps)".to_string())?;
+                if val.eq_ignore_ascii_case("auto") || val == "0" {
+                    args.overrides.bitrate_kbps = Some(0);
+                } else {
+                    let n: u16 = val
+                        .parse()
+                        .map_err(|_| format!("invalid bitrate '{val}' (expected 'auto' or 64..=510)"))?;
+                    if !(64..=510).contains(&n) {
+                        return Err(format!("bitrate {n} out of range (64..=510 or 'auto')"));
+                    }
+                    args.overrides.bitrate_kbps = Some(n);
+                }
+            }
             "--vbr" => args.overrides.cbr = Some(false),
             "--cbr" => args.overrides.cbr = Some(true),
             "--no-celt" => args.overrides.force_celt = Some(false),
@@ -1071,10 +1092,14 @@ fn main() {
         println!("  Target process : {target_desc}");
         println!("  Hook DLL       : {}", dll_path.display());
         println!("  Config file    : {}", ini_path.display());
+        let br_desc = if cfg.bitrate_kbps == 0 {
+            "auto (Discord slider)".to_string()
+        } else {
+            format!("{} kbps", cfg.bitrate_kbps)
+        };
         println!(
-            "  Audio          : stereo={} | bitrate={} bps (fixed) | gain={:+} dB | cbr={} | celt={} | music={} | fb={} | c={} | {}b",
+            "  Audio          : stereo={} | bitrate={br_desc} | gain={:+} dB | cbr={} | celt={} | music={} | fb={} | c={} | {}b",
             if cfg.enabled { "ON" } else { "OFF" },
-            opus::FIXED_BITRATE_BPS,
             cfg.gain_db,
             cfg.cbr,
             cfg.force_celt,
