@@ -1014,7 +1014,7 @@ fn replace_binary_safely(src: &Path, dst: &Path, unique_id: u128) -> Result<u64,
         }
         fs::rename(dst, &candidate).map_err(|e| {
             format!(
-                "Cannot move locked {} (try update.bat as Admin): {e}",
+                "Cannot move locked {} (close Discord or re-run PhoenixStereoSetup.exe): {e}",
                 file_name
             )
         })?;

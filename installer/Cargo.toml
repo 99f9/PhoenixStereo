@@ -1,0 +1,8 @@
+[package]
+name = "phoenix-stereo-setup"
+version = "1.4.4"
+edition = "2021"
+
+[[bin]]
+name = "PhoenixStereoSetup"
+path = "src/main.rs"

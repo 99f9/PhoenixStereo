@@ -1,5 +1,13 @@
 /target/
 /dist/
+/release/
+*.exe
+*.dll
+*.pdb
 *.zip
-phoenix_stereo.log
+*.log
+*.old.*
 phoenix_stereo.ini
+phoenix_stereo_channels.txt
+.DS_Store
+Thumbs.db

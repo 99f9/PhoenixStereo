@@ -1,0 +1,1391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Phoenix Stereo Setup</title>
+<style>
+  :root {
+    --bg: #FFFFFF;
+    --well: #F5F5F7;
+    --well-hover: #ECECF1;
+    --border: rgba(0, 0, 0, 0.08);
+    --border-hi: rgba(0, 0, 0, 0.16);
+    --ink: #1D1D1F;
+    --ink-sec: #6E6E73;
+    --ink-muted: #86868B;
+    --left-ch: #007AFF;
+    --right-ch: #6E56CF;
+    --green: #34C759;
+    --rose: #FF3B30;
+    --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--left-ch);
+    outline-offset: 2px;
+  }
+
+  .sheet {
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sheet.revealed .ui-settle {
+    animation: uiSettle 440ms var(--ease-apple) both;
+    animation-delay: calc(var(--s, 0) * 40ms);
+  }
+
+  @keyframes uiSettle {
+    from { opacity: 0.38; transform: translateY(9px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  /* =========================================================
+     FIRST-SCREEN STEREO WAVEFIELD & LIQUID CAUSTICS INTRO
+     ========================================================= */
+  .intro-film {
+    position: absolute;
+    inset: 0;
+    z-index: 45;
+    background: rgba(255, 255, 255, 0.86);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .intro-film.hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .intro-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  .intro-core {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    margin-top: -20px;
+  }
+  .badge-squircle {
+    width: 90px;
+    height: 90px;
+    border-radius: 24px;
+    background: linear-gradient(145deg, #2FA0FF 0%, #007AFF 44%, #6E56CF 100%);
+    display: grid;
+    place-items: center;
+    position: relative;
+    overflow: hidden;
+    box-shadow:
+      0 26px 56px rgba(0, 122, 255, 0.34),
+      0 8px 20px rgba(110, 86, 207, 0.24),
+      0 1.5px 0 rgba(255, 255, 255, 0.72) inset,
+      0 -2px 7px rgba(18, 20, 62, 0.25) inset;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+  .badge-squircle::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.05) 46%, transparent 52%);
+    pointer-events: none;
+  }
+  .sheen {
+    position: absolute;
+    inset: -30%;
+    background: linear-gradient(115deg, transparent 34%, rgba(255, 255, 255, 0.72) 50%, transparent 66%);
+    transform: translateX(-140%);
+    will-change: transform;
+  }
+  .intro-title {
+    margin-top: 22px;
+    font-size: 27px;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    color: var(--ink);
+    opacity: 0;
+    will-change: transform, opacity, filter;
+  }
+  .intro-sub {
+    margin-top: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-sec);
+    letter-spacing: -0.01em;
+    opacity: 0;
+    will-change: transform, opacity, filter;
+  }
+  .intro-pills {
+    margin-top: 14px;
+    display: flex;
+    gap: 7px;
+    opacity: 0;
+    will-change: transform, opacity, filter;
+  }
+  .ch-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    padding: 3.5px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    color: var(--ink-sec);
+  }
+  .ch-tag.l { color: var(--left-ch); border-color: rgba(0, 122, 255, 0.24); }
+  .ch-tag.r { color: var(--right-ch); border-color: rgba(110, 86, 207, 0.24); }
+
+  .skip-chip {
+    position: absolute;
+    bottom: 18px;
+    right: 18px;
+    z-index: 6;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+    background: rgba(255, 255, 255, 0.82);
+    color: var(--ink-sec);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-apple);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .skip-chip:hover { background: #FFF; color: var(--ink); }
+  }
+  .skip-chip:active { transform: scale(0.95); }
+
+  /* =========================================================
+     TOP DRAGGABLE BAR + MACOS TRAFFIC LIGHTS
+     ========================================================= */
+  .topbar {
+    height: 52px;
+    padding: 0 16px 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+    cursor: default;
+  }
+  .traffic {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 4px 2px;
+  }
+  .dot-btn {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 0.5px solid rgba(0, 0, 0, 0.14);
+    cursor: pointer; padding: 0;
+    display: grid; place-items: center;
+    transition: transform 110ms var(--ease-apple), filter 120ms ease;
+  }
+  .dot-btn svg { opacity: 0; transition: opacity 130ms ease; pointer-events: none; }
+  @media (hover: hover) and (pointer: fine) {
+    .traffic:hover .dot-btn svg { opacity: 0.72; }
+    .dot-btn:hover { filter: brightness(0.94); }
+  }
+  .dot-btn:active { transform: scale(0.88); }
+  .dot-btn.r { background: #FF5F57; }
+  .dot-btn.y { background: #FEBC2E; }
+  .dot-btn.g { background: #28C840; }
+
+  .seg {
+    display: inline-grid;
+    grid-template-columns: repeat(3, 1fr);
+    background: var(--well);
+    border-radius: 999px;
+    padding: 3px;
+    position: relative;
+  }
+  .seg-pill {
+    position: absolute;
+    top: 3px; left: 3px;
+    width: calc(33.333% - 2px);
+    height: calc(100% - 6px);
+    border-radius: 999px;
+    background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09), 0 0 0 0.5px rgba(0, 0, 0, 0.03);
+    transition: transform 260ms var(--ease-apple);
+  }
+  .seg[data-idx="1"] .seg-pill { transform: translateX(100%); }
+  .seg[data-idx="2"] .seg-pill { transform: translateX(200%); }
+  .seg-btn {
+    position: relative; z-index: 1;
+    border: none; background: transparent;
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    color: var(--ink-sec);
+    padding: 5px 12px; cursor: pointer;
+    transition: color 180ms ease;
+  }
+  .seg-btn.active { color: var(--ink); }
+
+  .play-mini {
+    border: 1px solid var(--border);
+    background: #FFF;
+    color: var(--ink-sec);
+    font-family: inherit;
+    font-size: 11px; font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-apple);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .play-mini:hover { background: var(--well); color: var(--ink); }
+  }
+  .play-mini:active { transform: scale(0.95); }
+
+  /* =========================================================
+     HERO
+     ========================================================= */
+  .hero {
+    padding: 6px 24px 15px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .app-ico {
+    width: 58px; height: 58px;
+    border-radius: 17px;
+    background: linear-gradient(145deg, #2FA0FF 0%, #007AFF 46%, #6E56CF 100%);
+    display: grid; place-items: center;
+    box-shadow:
+      0 14px 28px rgba(0, 122, 255, 0.24),
+      0 1px 0 rgba(255, 255, 255, 0.55) inset;
+    position: relative;
+    margin-bottom: 12px;
+  }
+  .app-ico.busy { animation: icoPulse 1.4s ease-in-out infinite; }
+  @keyframes icoPulse {
+    0%, 100% { transform: scale(1); box-shadow: 0 14px 28px rgba(0, 122, 255, 0.24); }
+    50% { transform: scale(1.045); box-shadow: 0 18px 34px rgba(110, 86, 207, 0.36); }
+  }
+  .hero h1 {
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+  }
+  .hero p {
+    margin-top: 5px;
+    font-size: 12.5px;
+    color: var(--ink-sec);
+    line-height: 1.42;
+    max-width: 356px;
+  }
+  .spec-strip {
+    margin-top: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: var(--well);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-sec);
+  }
+  .spec-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--left-ch), var(--right-ch));
+  }
+  .spec-dot.live { background: var(--green); box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.2); }
+
+  /* =========================================================
+     BODY — BUILD CARDS, BITRATE, ACCORDION, PROGRESS
+     ========================================================= */
+  .body {
+    padding: 0 24px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    flex: 1;
+  }
+
+  .cards {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 9px;
+  }
+  .card {
+    text-align: left;
+    border: 1px solid var(--border);
+    background: var(--well);
+    border-radius: 14px;
+    padding: 11px 12px;
+    cursor: pointer;
+    font-family: inherit;
+    position: relative;
+    overflow: hidden;
+    transition: background-color 150ms ease, border-color 150ms ease, transform 120ms var(--ease-apple), box-shadow 180ms ease;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .card:hover:not(:disabled) { background: var(--well-hover); }
+  }
+  .card:active:not(:disabled) { transform: scale(0.98); }
+  .card.selected {
+    background: #FFFFFF;
+    border-color: rgba(0, 122, 255, 0.55);
+    box-shadow: 0 4px 14px rgba(0, 122, 255, 0.11), 0 0 0 2px rgba(0, 122, 255, 0.12);
+  }
+  .card:disabled { opacity: 0.48; cursor: not-allowed; }
+  .c-top { display: flex; align-items: center; justify-content: space-between; }
+  .c-name { font-size: 13px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; }
+  .c-chk {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 1.5px solid rgba(0, 0, 0, 0.16);
+    background: #FFF;
+    display: grid; place-items: center;
+    transition: background-color 160ms ease, border-color 160ms ease, transform 180ms var(--ease-apple);
+  }
+  .c-chk svg { opacity: 0; transform: scale(0.6); transition: opacity 150ms ease, transform 180ms var(--ease-apple); }
+  .card.selected .c-chk {
+    background: linear-gradient(135deg, var(--left-ch), var(--right-ch));
+    border-color: transparent;
+  }
+  .card.selected .c-chk svg { opacity: 1; transform: scale(1); }
+  .c-meta {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .run-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--green); flex-shrink: 0;
+  }
+
+  /* BITRATE QUICK BAR */
+  .bitrate-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 13px;
+    background: var(--well);
+    border: 1px solid var(--border);
+  }
+  .br-label { display: flex; flex-direction: column; gap: 1px; }
+  .br-label strong { font-size: 12px; font-weight: 600; color: var(--ink); }
+  .br-label span { font-size: 10.5px; color: var(--ink-muted); }
+  .br-pills { display: flex; gap: 4px; background: rgba(0, 0, 0, 0.05); padding: 3px; border-radius: 999px; }
+  .br-btn {
+    border: none; background: transparent;
+    font-family: inherit; font-size: 11px; font-weight: 600;
+    color: var(--ink-sec);
+    padding: 4px 10px; border-radius: 999px;
+    cursor: pointer; transition: all 160ms var(--ease-apple);
+  }
+  .br-btn.active {
+    background: #FFFFFF; color: var(--ink);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  }
+
+  /* ACCORDION */
+  .acc {
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    background: #FFFFFF;
+    overflow: hidden;
+  }
+  .acc-btn {
+    width: 100%; border: none; background: transparent;
+    padding: 10px 13px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: inherit; font-size: 12.5px; font-weight: 600;
+    color: var(--ink); cursor: pointer;
+  }
+  .acc-chev { color: var(--ink-muted); transition: transform 260ms var(--ease-apple); }
+  .acc.open .acc-chev { transform: rotate(180deg); }
+  .acc-grid {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 260ms var(--ease-apple);
+  }
+  .acc.open .acc-grid { grid-template-rows: 1fr; }
+  .acc-inner { overflow: hidden; }
+  .acc-body {
+    padding: 2px 13px 12px;
+    border-top: 1px solid rgba(0, 0, 0, 0.05);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .opt-r {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--ink-sec);
+    padding-top: 6px;
+  }
+  .sw {
+    width: 36px; height: 21px; border-radius: 999px; border: none;
+    background: rgba(0, 0, 0, 0.14);
+    position: relative; cursor: pointer;
+    transition: background-color 200ms ease;
+    flex-shrink: 0;
+  }
+  .sw::after {
+    content: "";
+    position: absolute; top: 2px; left: 2px;
+    width: 17px; height: 17px; border-radius: 50%;
+    background: #FFF; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition: transform 220ms var(--ease-apple);
+  }
+  .sw[aria-checked="true"] { background: var(--green); }
+  .sw[aria-checked="true"]::after { transform: translateX(15px); }
+
+  .path-row {
+    margin-top: 2px;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .path-box {
+    flex: 1;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--well);
+    font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+    font-size: 11px;
+    color: var(--ink-sec);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .browse-btn {
+    border: 1px solid var(--border);
+    background: #FFFFFF;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 6px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .browse-btn:hover { background: var(--well); }
+  }
+
+  /* PROGRESS */
+  .prog {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 11px 13px;
+    border-radius: 13px;
+    background: var(--well);
+    border: 1px solid var(--border);
+  }
+  .prog.show { display: flex; }
+  .prog-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; gap: 8px; }
+  .prog-msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .prog-pct { color: var(--ink-sec); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .bar-t { height: 6px; border-radius: 999px; background: rgba(0, 0, 0, 0.08); overflow: hidden; }
+  .bar-f {
+    height: 100%; width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--left-ch), var(--right-ch));
+    transition: width 240ms var(--ease-apple);
+  }
+  .bar-f.done { background: var(--green); }
+  .bar-f.err { background: var(--rose); }
+  .prog-detail {
+    font-size: 11px;
+    color: var(--ink-sec);
+    line-height: 1.38;
+    display: none;
+  }
+  .prog-detail.show { display: block; }
+  .prog-detail.err { color: var(--rose); }
+
+  /* =========================================================
+     FOOTER CTA
+     ========================================================= */
+  .cta-wrap {
+    padding: 0 24px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+  .cta {
+    height: 46px; width: 100%; border: none; border-radius: 999px;
+    background: var(--ink); color: #FFF;
+    font-family: inherit; font-size: 14px; font-weight: 600;
+    cursor: pointer; position: relative; overflow: hidden;
+    box-shadow: 0 10px 22px rgba(29, 29, 31, 0.16);
+    transition: transform 140ms var(--ease-apple), background-color 180ms ease, box-shadow 180ms ease, opacity 140ms ease;
+  }
+  .cta::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(112deg, transparent 32%, rgba(255, 255, 255, 0.2) 50%, transparent 68%);
+    transform: translateX(-115%);
+    transition: transform 480ms var(--ease-out);
+    pointer-events: none;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .cta:hover:not(:disabled)::after { transform: translateX(115%); }
+    .cta:hover:not(:disabled) { background: #2B2B30; transform: translateY(-1px); box-shadow: 0 13px 26px rgba(29, 29, 31, 0.21); }
+    .cta.danger:hover:not(:disabled) { background: #E63228; }
+    .cta.success:hover:not(:disabled) { background: #2FB851; }
+  }
+  .cta:active:not(:disabled) { transform: scale(0.985) translateY(0); }
+  .cta:disabled { opacity: 0.45; cursor: not-allowed; }
+  .cta.danger { background: var(--rose); box-shadow: 0 10px 22px rgba(255, 59, 48, 0.22); }
+  .cta.success { background: var(--green); box-shadow: 0 10px 22px rgba(52, 199, 89, 0.24); }
+
+  .sub-foot {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: var(--ink-muted); padding: 0 4px;
+  }
+  .foot-links { display: flex; gap: 12px; align-items: center; }
+  .link-btn {
+    border: none; background: transparent;
+    color: var(--left-ch); font-family: inherit;
+    font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .link-btn:hover { text-decoration: underline; }
+  .reset-link { display: none; }
+  .reset-link.show { display: inline; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sheet.revealed .ui-settle, .app-ico.busy { animation: none !important; }
+  }
+</style>
+</head>
+<body>
+  <main class="sheet" id="sheet" role="application" aria-label="Phoenix Stereo Setup">
+    <!-- First-Screen Dual-Channel Stereo Wavefield + Liquid Caustics Intro -->
+    <div class="intro-film" id="introFilm">
+      <canvas class="intro-canvas" id="introCanvas"></canvas>
+      <div class="intro-core">
+        <div class="badge-squircle" id="iBadge">
+          <div class="sheen" id="iSheen"></div>
+          <svg width="48" height="48" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+            <path id="arcL2" d="M14 14C9.5 19.2 9.5 28.8 14 34" stroke="#FFF" stroke-width="3.2" stroke-linecap="round"/>
+            <path id="arcL1" d="M19.5 18.5C16.8 21.6 16.8 26.4 19.5 29.5" stroke="#FFF" stroke-opacity="0.9" stroke-width="3.2" stroke-linecap="round"/>
+            <path id="arcR2" d="M34 14C38.5 19.2 38.5 28.8 34 34" stroke="#FFF" stroke-width="3.2" stroke-linecap="round"/>
+            <path id="arcR1" d="M28.5 18.5C31.2 21.6 31.2 26.4 28.5 29.5" stroke="#FFF" stroke-opacity="0.9" stroke-width="3.2" stroke-linecap="round"/>
+            <circle id="arcDot" cx="24" cy="24" r="3.6" fill="#FFF"/>
+          </svg>
+        </div>
+        <div class="intro-title" id="iTitle">Phoenix Stereo</div>
+        <div class="intro-sub" id="iSub">True 510 kbps stereo audio for Discord Phoenix</div>
+        <div class="intro-pills" id="iPills">
+          <span class="ch-tag l">L · 48 kHz</span>
+          <span class="ch-tag r">R · 24-bit</span>
+        </div>
+      </div>
+      <button class="skip-chip" id="skipBtn" type="button">Skip</button>
+    </div>
+
+    <header class="topbar" id="dragBar">
+      <div class="traffic">
+        <button class="dot-btn r" id="closeWinBtn" title="Close" aria-label="Close" type="button">
+          <svg width="6" height="6" viewBox="0 0 8 8" stroke="#4D0000" stroke-width="1.5" stroke-linecap="round"><path d="M1.5 1.5L6.5 6.5M6.5 1.5L1.5 6.5"/></svg>
+        </button>
+        <button class="dot-btn y" id="minWinBtn" title="Minimize" aria-label="Minimize" type="button">
+          <svg width="6" height="6" viewBox="0 0 8 8" stroke="#6B4800" stroke-width="1.5" stroke-linecap="round"><path d="M1.3 4H6.7"/></svg>
+        </button>
+        <button class="dot-btn g" id="greenDotBtn" title="Replay Intro" aria-label="Replay Intro" type="button">
+          <svg width="6" height="6" viewBox="0 0 8 8" fill="none" stroke="#00550E" stroke-width="1.4" stroke-linecap="round"><path d="M6.4 4A2.4 2.4 0 1 1 5.6 2.2"/></svg>
+        </button>
+      </div>
+      <div class="seg" id="seg" data-idx="0">
+        <div class="seg-pill"></div>
+        <button class="seg-btn active" data-mode="install" data-idx="0" type="button">Install</button>
+        <button class="seg-btn" data-mode="update" data-idx="1" type="button">Update</button>
+        <button class="seg-btn" data-mode="uninstall" data-idx="2" type="button">Remove</button>
+      </div>
+      <button class="play-mini" id="replayBtn" type="button">▶ Intro</button>
+    </header>
+
+    <section class="hero ui-settle" style="--s:0">
+      <div class="app-ico" id="appIco" aria-hidden="true">
+        <svg width="30" height="30" viewBox="0 0 48 48" fill="none">
+          <path d="M14 14C9.5 19.2 9.5 28.8 14 34" stroke="#FFF" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M19.5 18.5C16.8 21.6 16.8 26.4 19.5 29.5" stroke="#FFF" stroke-opacity="0.88" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M34 14C38.5 19.2 38.5 28.8 34 34" stroke="#FFF" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M28.5 18.5C31.2 21.6 31.2 26.4 28.5 29.5" stroke="#FFF" stroke-opacity="0.88" stroke-width="3.6" stroke-linecap="round"/>
+          <circle cx="24" cy="24" r="3.6" fill="#FFF"/>
+        </svg>
+      </div>
+      <h1 id="heroTitle">Install Phoenix Stereo</h1>
+      <p id="heroSub">Runtime 2-channel Opus CELT stereo &amp; DSP overlay for Discord Phoenix. Zero files patched on disk.</p>
+      <div class="spec-strip"><span class="spec-dot" id="specDot"></span><span id="specText">Scanning Discord Phoenix builds…</span></div>
+    </section>
+
+    <section class="body">
+      <div class="cards ui-settle" style="--s:1" id="cards">
+        <button class="card" type="button" data-id="stable" disabled>
+          <div class="c-top"><span class="c-name">Discord Stable</span><span class="c-chk"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M2 6.3L4.7 8.8L10 3.2" stroke="#FFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+          <div class="c-meta">Scanning…</div>
+        </button>
+        <button class="card" type="button" data-id="canary" disabled>
+          <div class="c-top"><span class="c-name">Discord Canary</span><span class="c-chk"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M2 6.3L4.7 8.8L10 3.2" stroke="#FFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+          <div class="c-meta">Scanning…</div>
+        </button>
+        <button class="card" type="button" data-id="ptb" disabled>
+          <div class="c-top"><span class="c-name">Discord PTB</span><span class="c-chk"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M2 6.3L4.7 8.8L10 3.2" stroke="#FFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+          <div class="c-meta">Scanning…</div>
+        </button>
+        <button class="card" type="button" data-id="beta" disabled>
+          <div class="c-top"><span class="c-name">Legacy Beta</span><span class="c-chk"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M2 6.3L4.7 8.8L10 3.2" stroke="#FFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+          <div class="c-meta">Scanning…</div>
+        </button>
+      </div>
+
+      <div class="bitrate-row ui-settle" style="--s:2" id="bitrateRow">
+        <div class="br-label">
+          <strong>Default Opus Bitrate</strong>
+          <span>Adjustable live mid-call</span>
+        </div>
+        <div class="br-pills" id="brPills">
+          <button class="br-btn" data-br="auto" type="button">Auto</button>
+          <button class="br-btn active" data-br="320" type="button">320k</button>
+          <button class="br-btn" data-br="510" type="button">510k</button>
+        </div>
+      </div>
+
+      <div class="acc ui-settle" style="--s:3" id="acc">
+        <button class="acc-btn" id="accBtn" type="button">
+          <span>Options &amp; Install Path</span>
+          <svg class="acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div class="acc-grid"><div class="acc-inner"><div class="acc-body">
+          <div class="opt-r"><span>Start watcher silently with Windows</span><button class="sw" id="swAutoStart" role="switch" aria-checked="true" type="button"></button></div>
+          <div class="opt-r"><span>Stereo Mic Test &amp; Voice Messages</span><button class="sw" id="swExtras" role="switch" aria-checked="true" type="button"></button></div>
+          <div class="opt-r"><span>Open Windows Sound Settings after install</span><button class="sw" id="swSound" role="switch" aria-checked="false" type="button"></button></div>
+          <div class="path-row">
+            <div class="path-box" id="pathBox">%LOCALAPPDATA%\PhoenixStereo</div>
+            <button class="browse-btn" id="browseBtn" type="button">Browse…</button>
+          </div>
+        </div></div></div>
+      </div>
+
+      <div class="prog" id="prog">
+        <div class="prog-top"><span class="prog-msg" id="progStage">Preparing…</span><span class="prog-pct" id="progPct">0%</span></div>
+        <div class="bar-t"><div class="bar-f" id="barFill"></div></div>
+        <div class="prog-detail" id="progDetail"></div>
+      </div>
+    </section>
+
+    <footer class="cta-wrap ui-settle" style="--s:4">
+      <button class="cta" id="ctaBtn" type="button">Install Phoenix Stereo</button>
+      <div class="sub-foot">
+        <span id="footHint">Alt+Shift+S toggles overlay</span>
+        <div class="foot-links">
+          <button class="link-btn reset-link" id="resetBtn" type="button">Back</button>
+          <button class="link-btn" id="soundBtn" type="button">Sound Settings (mmsys.cpl) ↗</button>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+<script>
+(() => {
+  const sheet = document.getElementById('sheet');
+  const introFilm = document.getElementById('introFilm');
+  const canvas = document.getElementById('introCanvas');
+  const ctx = canvas.getContext('2d');
+  const iBadge = document.getElementById('iBadge');
+  const iSheen = document.getElementById('iSheen');
+  const iTitle = document.getElementById('iTitle');
+  const iSub = document.getElementById('iSub');
+  const iPills = document.getElementById('iPills');
+  const arcL1 = document.getElementById('arcL1');
+  const arcL2 = document.getElementById('arcL2');
+  const arcR1 = document.getElementById('arcR1');
+  const arcR2 = document.getElementById('arcR2');
+  const arcDot = document.getElementById('arcDot');
+  const innerArcLen = arcL1.getTotalLength();
+  const outerArcLen = arcL2.getTotalLength();
+
+  const seg = document.getElementById('seg');
+  const heroTitle = document.getElementById('heroTitle');
+  const heroSub = document.getElementById('heroSub');
+  const specDot = document.getElementById('specDot');
+  const specText = document.getElementById('specText');
+  const bitrateRow = document.getElementById('bitrateRow');
+  const acc = document.getElementById('acc');
+  const prog = document.getElementById('prog');
+  const progStage = document.getElementById('progStage');
+  const progPct = document.getElementById('progPct');
+  const barFill = document.getElementById('barFill');
+  const progDetail = document.getElementById('progDetail');
+  const ctaBtn = document.getElementById('ctaBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const appIco = document.getElementById('appIco');
+  const swAutoStart = document.getElementById('swAutoStart');
+  const swExtras = document.getElementById('swExtras');
+  const swSound = document.getElementById('swSound');
+  const pathBox = document.getElementById('pathBox');
+
+  let rafId = 0;
+  let mode = 'install';
+  let state = 'idle'; // idle | busy | done | error
+  let bitrate = '320';
+  let installDir = '';
+  let scanData = null;
+  let lastHeight = 0;
+
+  function postNative(obj) {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(JSON.stringify(obj));
+    }
+  }
+
+  function computeTargetHeight() {
+    let h = 594;
+    if (mode === 'uninstall') h -= 54;
+    if (acc.classList.contains('open')) h += 154;
+    if (prog.classList.contains('show')) {
+      h += progDetail.classList.contains('show') ? 96 : 64;
+    }
+    return h;
+  }
+
+  function syncHeight() {
+    const h = computeTargetHeight();
+    if (h !== lastHeight) {
+      lastHeight = h;
+      postNative({ cmd: 'resize', height: h });
+    }
+  }
+
+  /* =========================================================
+     60/120FPS STEREO WAVEFIELD & LIQUID CAUSTICS INTRO
+     ========================================================= */
+  const clamp01 = v => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const easeOutCubic = t => { const u = 1 - clamp01(t); return 1 - u * u * u; };
+  const easeOutQuart = t => { const u = 1 - clamp01(t); return 1 - u * u * u * u; };
+  const easeInOut = t => { const x = clamp01(t); return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2; };
+  const springPop = t => {
+    const x = clamp01(t);
+    if (x === 0 || x === 1) return x;
+    return 1 - Math.exp(-7.2 * x) * Math.cos(10.5 * x);
+  };
+
+  function makeBokehSprite(rgb) {
+    const c = document.createElement('canvas');
+    c.width = 48; c.height = 48;
+    const g = c.getContext('2d');
+    const rg = g.createRadialGradient(24, 24, 0, 24, 24, 24);
+    rg.addColorStop(0, `rgba(${rgb}, 0.95)`);
+    rg.addColorStop(0.28, `rgba(${rgb}, 0.45)`);
+    rg.addColorStop(0.65, `rgba(${rgb}, 0.10)`);
+    rg.addColorStop(1, `rgba(${rgb}, 0)`);
+    g.fillStyle = rg;
+    g.fillRect(0, 0, 48, 48);
+    return c;
+  }
+
+  const bokehSprites = [
+    makeBokehSprite('0,122,255'),
+    makeBokehSprite('56,189,248'),
+    makeBokehSprite('110,86,207'),
+    makeBokehSprite('168,85,247')
+  ];
+  const motes = Array.from({ length: 22 }, (_, i) => ({
+    angle: (i / 22) * Math.PI * 2 + (i % 3) * 0.19,
+    maxR: 120 + ((i * 37) % 135),
+    size: 10 + ((i * 13) % 16),
+    delay: (i % 7) * 0.032,
+    phase: i * 1.4,
+    sprite: bokehSprites[i % bokehSprites.length]
+  }));
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = introFilm.getBoundingClientRect();
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function drawStereoPerimeterAura(w, h, t, alpha, surge) {
+    const depth = 62 + surge * 26;
+
+    let g = ctx.createLinearGradient(0, 0, depth, 0);
+    g.addColorStop(0, `rgba(0, 122, 255, ${0.28 * alpha})`);
+    g.addColorStop(0.5, `rgba(56, 189, 248, ${0.09 * alpha})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, depth, h);
+
+    g = ctx.createLinearGradient(w, 0, w - depth, 0);
+    g.addColorStop(0, `rgba(110, 86, 207, ${0.28 * alpha})`);
+    g.addColorStop(0.5, `rgba(168, 85, 247, ${0.09 * alpha})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(w - depth, 0, depth, h);
+
+    g = ctx.createLinearGradient(0, 0, 0, depth * 0.85);
+    g.addColorStop(0, `rgba(56, 189, 248, ${0.16 * alpha})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, depth * 0.85);
+
+    g = ctx.createLinearGradient(0, h, 0, h - depth * 0.85);
+    g.addColorStop(0, `rgba(110, 86, 207, ${0.16 * alpha})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, h - depth * 0.85, w, depth * 0.85);
+
+    const corners = [
+      [0, 0, '0,122,255'],
+      [w, 0, '110,86,207'],
+      [w, h, '168,85,247'],
+      [0, h, '56,189,248']
+    ];
+    const cr = 135 + surge * 55;
+    for (const [bx, by, rgb] of corners) {
+      const rg = ctx.createRadialGradient(bx, by, 0, bx, by, cr);
+      rg.addColorStop(0, `rgba(${rgb}, ${0.25 * alpha})`);
+      rg.addColorStop(0.55, `rgba(${rgb}, ${0.065 * alpha})`);
+      rg.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = rg;
+      ctx.fillRect(bx - cr, by - cr, cr * 2, cr * 2);
+    }
+
+    const ang = t * Math.PI * 1.9;
+    const lg = ctx.createLinearGradient(
+      w * 0.5 + Math.cos(ang) * w * 0.5, h * 0.5 + Math.sin(ang) * h * 0.5,
+      w * 0.5 - Math.cos(ang) * w * 0.5, h * 0.5 - Math.sin(ang) * h * 0.5
+    );
+    lg.addColorStop(0, `rgba(0, 122, 255, ${0.65 * alpha})`);
+    lg.addColorStop(0.5, `rgba(110, 86, 207, ${0.68 * alpha})`);
+    lg.addColorStop(1, `rgba(56, 189, 248, ${0.62 * alpha})`);
+    ctx.strokeStyle = lg;
+    ctx.lineWidth = 3 + surge * 1.4;
+    ctx.strokeRect(1.5, 1.5, w - 3, h - 3);
+  }
+
+  function playIntro() {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      finishIntro(false);
+      return;
+    }
+    cancelAnimationFrame(rafId);
+    sheet.classList.remove('revealed');
+    introFilm.classList.remove('hidden');
+    introFilm.style.opacity = '1';
+    resizeCanvas();
+
+    [arcL1, arcR1].forEach(el => {
+      el.style.strokeDasharray = `${innerArcLen}`;
+      el.style.strokeDashoffset = `${innerArcLen}`;
+    });
+    [arcL2, arcR2].forEach(el => {
+      el.style.strokeDasharray = `${outerArcLen}`;
+      el.style.strokeDashoffset = `${outerArcLen}`;
+    });
+    arcDot.style.opacity = '0';
+
+    const t0 = performance.now();
+    const dur = 2950;
+
+    function frame(now) {
+      const raw = (now - t0) / dur;
+      const t = clamp01(raw);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = canvas.width / dpr;
+      const h = canvas.height / dpr;
+      const cx = w * 0.5;
+      const cy = h * 0.415;
+
+      ctx.clearRect(0, 0, w, h);
+
+      const fadeOut = 1 - easeInOut((t - 0.74) / 0.26);
+      const edgeIn = easeOutCubic(t / 0.20);
+      const surge = Math.sin(clamp01((t - 0.36) / 0.36) * Math.PI);
+
+      const ea = edgeIn * fadeOut;
+      if (ea > 0.01) drawStereoPerimeterAura(w, h, t, ea, surge);
+
+      const rayEnv = Math.sin(clamp01((t - 0.10) / 0.72) * Math.PI) * fadeOut;
+      if (rayEnv > 0.01) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(t * 0.32);
+        for (let i = 0; i < 8; i++) {
+          ctx.rotate(Math.PI / 4);
+          const isLeftRay = i % 2 === 0;
+          const rg = ctx.createLinearGradient(0, 0, 0, -235);
+          rg.addColorStop(0, isLeftRay ? `rgba(0, 122, 255, ${0.12 * rayEnv})` : `rgba(110, 86, 207, ${0.12 * rayEnv})`);
+          rg.addColorStop(0.55, isLeftRay ? `rgba(56, 189, 248, ${0.045 * rayEnv})` : `rgba(168, 85, 247, ${0.045 * rayEnv})`);
+          rg.addColorStop(1, 'rgba(255, 255, 255, 0)');
+          ctx.fillStyle = rg;
+          ctx.beginPath();
+          ctx.moveTo(-9, 0);
+          ctx.lineTo(9, 0);
+          ctx.lineTo(46, -235);
+          ctx.lineTo(-46, -235);
+          ctx.closePath();
+          ctx.fill();
+        }
+        const cg = ctx.createRadialGradient(0, 0, 10, 0, 0, 148);
+        cg.addColorStop(0, `rgba(0, 122, 255, ${0.22 * rayEnv})`);
+        cg.addColorStop(0.45, `rgba(110, 86, 207, ${0.11 * rayEnv})`);
+        cg.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.arc(0, 0, 148, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      const ribbonEnv = Math.sin(clamp01(t / 0.72) * Math.PI) * fadeOut;
+      if (ribbonEnv > 0.01) {
+        const travel = easeOutCubic(t / 0.34);
+        const amp = (32 - easeOutQuart(t) * 14) * ribbonEnv;
+        for (let ch = 0; ch < 2; ch++) {
+          const isLeft = ch === 0;
+          const rgb = isLeft ? '0,122,255' : '110,86,207';
+          const xStart = isLeft ? 0 : w * (1 - travel);
+          const xEnd = isLeft ? w * travel : w;
+          const buildPath = () => {
+            ctx.beginPath();
+            for (let x = xStart; x <= xEnd; x += 3) {
+              const nx = (x - cx) / (w * 0.44);
+              const env = Math.exp(-nx * nx * 1.9);
+              const harmonic = Math.sin(nx * (isLeft ? 5.6 : 6.4) + (isLeft ? t * 14 : -t * 13.2) + ch * 1.1)
+                             + 0.35 * Math.sin(nx * 11.2 - t * 18 + ch * 2.3);
+              const y = cy + harmonic * amp * env;
+              if (x === xStart) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            }
+          };
+          buildPath();
+          ctx.strokeStyle = `rgba(${rgb}, ${0.14 * ribbonEnv})`;
+          ctx.lineWidth = 14;
+          ctx.stroke();
+          buildPath();
+          ctx.strokeStyle = `rgba(${rgb}, ${0.34 * ribbonEnv})`;
+          ctx.lineWidth = 5;
+          ctx.stroke();
+          buildPath();
+          ctx.strokeStyle = `rgba(${rgb}, ${0.72 * ribbonEnv})`;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
+      }
+
+      for (let k = 0; k < 3; k++) {
+        const rt = clamp01((t - (0.12 + k * 0.095)) / 0.56);
+        if (rt <= 0 || rt >= 1) continue;
+        const rad = 38 + easeOutQuart(rt) * 285;
+        const baseA = Math.sin(rt * Math.PI) * (0.36 - k * 0.06) * fadeOut;
+
+        ctx.save();
+        ctx.beginPath();
+        for (let a = 0; a <= Math.PI * 2 + 0.09; a += 0.09) {
+          const wobble = Math.sin(a * 4 + t * 7.6 + k * 2.1) * (4.5 + rt * 10)
+                       + Math.cos(a * 6 - t * 5.8) * 3.2;
+          const px = cx + Math.cos(a) * (rad + wobble);
+          const py = cy + Math.sin(a) * (rad + wobble);
+          if (a === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+
+        const rgb = k === 0 ? '0,122,255' : (k === 1 ? '56,189,248' : '110,86,207');
+        ctx.strokeStyle = `rgba(${rgb}, ${baseA * 0.22})`;
+        ctx.lineWidth = 24 - k * 3;
+        ctx.stroke();
+        ctx.strokeStyle = `rgba(${rgb}, ${baseA * 0.44})`;
+        ctx.lineWidth = 10 - k * 1.5;
+        ctx.stroke();
+        ctx.strokeStyle = `rgba(${rgb}, ${baseA * 0.78})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (t > 0.11 && fadeOut > 0.02) {
+        ctx.save();
+        for (const m of motes) {
+          const mt = clamp01((t - 0.11 - m.delay) / 0.66);
+          if (mt <= 0 || mt >= 1) continue;
+          const r = 34 + easeOutCubic(mt) * m.maxR;
+          const a = m.angle + mt * 0.42;
+          const x = cx + Math.cos(a) * r;
+          const y = cy + Math.sin(a) * r - mt * 16;
+          const twinkle = 0.55 + 0.45 * Math.sin(t * 14 + m.phase);
+          ctx.globalAlpha = Math.sin(mt * Math.PI) * 0.62 * twinkle * fadeOut;
+          ctx.drawImage(m.sprite, x - m.size * 0.5, y - m.size * 0.5, m.size, m.size);
+        }
+        ctx.restore();
+      }
+
+      const pop = springPop((t - 0.06) / 0.26);
+      const iconAlpha = easeOutCubic((t - 0.05) / 0.13) * fadeOut;
+      const tilt = (1 - easeOutCubic((t - 0.06) / 0.28)) * -4.6;
+      const exitLift = (1 - fadeOut) * -24;
+      iBadge.style.opacity = String(iconAlpha);
+      iBadge.style.transform = `translateY(${((1 - clamp01(pop)) * 18 + exitLift).toFixed(2)}px) scale(${(0.78 + 0.22 * pop).toFixed(4)}) rotate(${tilt.toFixed(2)}deg)`;
+
+      const dotT = easeOutCubic((t - 0.14) / 0.12);
+      arcDot.style.opacity = String(dotT);
+      const inArcT = easeOutCubic((t - 0.18) / 0.16);
+      const outArcT = easeOutCubic((t - 0.25) / 0.18);
+      [arcL1, arcR1].forEach(el => { el.style.strokeDashoffset = (innerArcLen * (1 - inArcT)).toFixed(2); });
+      [arcL2, arcR2].forEach(el => { el.style.strokeDashoffset = (outerArcLen * (1 - outArcT)).toFixed(2); });
+
+      const sheenT = clamp01((t - 0.27) / 0.24);
+      iSheen.style.transform = `translateX(${(-140 + sheenT * 290).toFixed(1)}%)`;
+
+      const outBlur = (1 - fadeOut) * 12;
+      const titleT = easeOutCubic((t - 0.18) / 0.23);
+      iTitle.style.opacity = String(titleT * fadeOut);
+      iTitle.style.filter = `blur(${((1 - titleT) * 14 + outBlur).toFixed(2)}px)`;
+      iTitle.style.transform = `translateY(${((1 - titleT) * 10 + exitLift * 0.55).toFixed(2)}px)`;
+
+      const subT = easeOutCubic((t - 0.28) / 0.22);
+      iSub.style.opacity = String(subT * fadeOut);
+      iSub.style.filter = `blur(${((1 - subT) * 10 + outBlur).toFixed(2)}px)`;
+      iSub.style.transform = `translateY(${((1 - subT) * 8 + exitLift * 0.45).toFixed(2)}px)`;
+
+      const pillsT = easeOutCubic((t - 0.35) / 0.20);
+      iPills.style.opacity = String(pillsT * fadeOut);
+      iPills.style.filter = `blur(${((1 - pillsT) * 8 + outBlur).toFixed(2)}px)`;
+      iPills.style.transform = `translateY(${((1 - pillsT) * 7 + exitLift * 0.35).toFixed(2)}px)`;
+
+      introFilm.style.background = `rgba(255, 255, 255, ${(0.86 * fadeOut).toFixed(3)})`;
+      introFilm.style.backdropFilter = `blur(${(22 * fadeOut).toFixed(1)}px) saturate(${(100 + 65 * fadeOut).toFixed(0)}%)`;
+      introFilm.style.webkitBackdropFilter = introFilm.style.backdropFilter;
+
+      if (raw < 1) {
+        rafId = requestAnimationFrame(frame);
+      } else {
+        finishIntro(true);
+      }
+    }
+    rafId = requestAnimationFrame(frame);
+  }
+
+  function finishIntro(cascade = true) {
+    cancelAnimationFrame(rafId);
+    introFilm.classList.add('hidden');
+    if (cascade) {
+      sheet.classList.remove('revealed');
+      void sheet.offsetWidth;
+      sheet.classList.add('revealed');
+    }
+  }
+
+  /* =========================================================
+     WINDOW CONTROLS, DRAGGING & UI STATE
+     ========================================================= */
+  document.getElementById('dragBar').addEventListener('mousedown', e => {
+    if (e.button !== 0 || e.target.closest('button')) return;
+    postNative({ cmd: 'drag' });
+  });
+  document.getElementById('closeWinBtn').addEventListener('click', () => postNative({ cmd: 'close' }));
+  document.getElementById('minWinBtn').addEventListener('click', () => postNative({ cmd: 'minimize' }));
+  document.getElementById('greenDotBtn').addEventListener('click', () => { if (state !== 'busy') playIntro(); });
+  document.getElementById('replayBtn').addEventListener('click', () => { if (state !== 'busy') playIntro(); });
+  document.getElementById('skipBtn').addEventListener('click', () => finishIntro(true));
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !introFilm.classList.contains('hidden')) {
+      finishIntro(true);
+    }
+  });
+
+  function selectedChannels() {
+    return Array.from(document.querySelectorAll('.card.selected:not(:disabled)')).map(el => el.dataset.id);
+  }
+
+  function setMode(next) {
+    if (state === 'busy') return;
+    mode = next;
+    state = 'idle';
+    prog.classList.remove('show');
+    progDetail.classList.remove('show', 'err');
+    barFill.classList.remove('done', 'err');
+    ctaBtn.classList.remove('danger', 'success');
+    resetBtn.classList.remove('show');
+    appIco.classList.remove('busy');
+
+    const idx = next === 'install' ? '0' : next === 'update' ? '1' : '2';
+    seg.dataset.idx = idx;
+    seg.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === next));
+
+    if (mode === 'install') {
+      heroTitle.textContent = 'Install Phoenix Stereo';
+      heroSub.textContent = 'Runtime 2-channel Opus CELT stereo & DSP overlay for Discord Phoenix. Zero files patched on disk.';
+      ctaBtn.textContent = 'Install Phoenix Stereo';
+      bitrateRow.style.display = 'flex';
+    } else if (mode === 'update') {
+      heroTitle.textContent = 'Update Phoenix Stereo';
+      heroSub.textContent = 'Download the latest release from GitHub while keeping your DSP profiles and hotkeys intact.';
+      ctaBtn.textContent = 'Update Phoenix Stereo';
+      bitrateRow.style.display = 'flex';
+    } else {
+      heroTitle.textContent = 'Remove Phoenix Stereo';
+      heroSub.textContent = 'Stop the background watcher, remove Windows auto-start, and delete local binaries cleanly.';
+      ctaBtn.textContent = 'Uninstall Phoenix Stereo';
+      ctaBtn.classList.add('danger');
+      bitrateRow.style.display = 'none';
+    }
+    updateCtaEnabled();
+    syncHeight();
+  }
+
+  function updateCtaEnabled() {
+    if (state === 'busy') {
+      ctaBtn.disabled = true;
+      return;
+    }
+    if (state === 'done') {
+      ctaBtn.disabled = false;
+      return;
+    }
+    if (mode === 'uninstall') {
+      ctaBtn.disabled = false;
+      return;
+    }
+    const foundAny = Array.from(document.querySelectorAll('.card')).some(c => !c.disabled);
+    ctaBtn.disabled = foundAny && selectedChannels().length === 0;
+  }
+
+  seg.querySelectorAll('.seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  });
+
+  document.querySelectorAll('.card').forEach(c => {
+    c.addEventListener('click', () => {
+      if (state === 'busy' || c.disabled) return;
+      c.classList.toggle('selected');
+      updateCtaEnabled();
+    });
+  });
+
+  function setBitrate(br) {
+    bitrate = br;
+    document.querySelectorAll('.br-btn').forEach(b => b.classList.toggle('active', b.dataset.br === br));
+  }
+  document.querySelectorAll('.br-btn').forEach(b => {
+    b.addEventListener('click', () => { if (state !== 'busy') setBitrate(b.dataset.br); });
+  });
+
+  document.getElementById('accBtn').addEventListener('click', () => {
+    acc.classList.toggle('open');
+    syncHeight();
+  });
+
+  document.querySelectorAll('.sw').forEach(s => {
+    s.addEventListener('click', () => {
+      if (state === 'busy') return;
+      s.setAttribute('aria-checked', s.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+    });
+  });
+
+  document.getElementById('browseBtn').addEventListener('click', () => {
+    if (state !== 'busy') postNative({ cmd: 'browse_folder', current: installDir });
+  });
+
+  document.getElementById('soundBtn').addEventListener('click', () => {
+    postNative({ cmd: 'open_sound' });
+  });
+
+  resetBtn.addEventListener('click', () => {
+    setMode(mode);
+    postNative({ cmd: 'scan' });
+  });
+
+  ctaBtn.addEventListener('click', () => {
+    if (state === 'busy') return;
+    if (state === 'done') {
+      if (mode === 'uninstall') {
+        postNative({ cmd: 'close' });
+      } else {
+        postNative({ cmd: 'open_discord', channels: selectedChannels() });
+        postNative({ cmd: 'close' });
+      }
+      return;
+    }
+
+    state = 'busy';
+    ctaBtn.disabled = true;
+    ctaBtn.classList.remove('success');
+    appIco.classList.add('busy');
+    prog.classList.add('show');
+    progDetail.classList.remove('show', 'err');
+    barFill.classList.remove('done', 'err');
+    barFill.style.width = '6%';
+    progStage.textContent = mode === 'uninstall' ? 'Stopping watcher…' : 'Starting…';
+    progPct.textContent = '6%';
+    syncHeight();
+
+    postNative({
+      cmd: mode,
+      channels: selectedChannels(),
+      bitrate,
+      autoStart: swAutoStart.getAttribute('aria-checked') === 'true',
+      stereoExtras: swExtras.getAttribute('aria-checked') === 'true',
+      openSoundAfter: swSound.getAttribute('aria-checked') === 'true',
+      installDir
+    });
+  });
+
+  /* =========================================================
+     NATIVE BACKEND EVENT HANDLER
+     ========================================================= */
+  window.__onNativeEvent = ev => {
+    if (!ev || !ev.type) return;
+
+    if (ev.type === 'scan') {
+      scanData = ev;
+      installDir = ev.installDir || '';
+      pathBox.textContent = ev.installDirDisplay || ev.installDir || '%LOCALAPPDATA%\\PhoenixStereo';
+      pathBox.title = installDir;
+
+      swAutoStart.setAttribute('aria-checked', ev.autoStart ? 'true' : 'false');
+      swExtras.setAttribute('aria-checked', ev.stereoExtras !== false ? 'true' : 'false');
+      if (ev.bitrate) setBitrate(ev.bitrate);
+
+      const saved = (ev.savedChannels || '').toLowerCase();
+      const savedSet = saved ? saved.split(',').map(s => s.trim()) : [];
+      let foundCount = 0;
+      let anySelected = false;
+
+      (ev.builds || []).forEach(b => {
+        const card = document.querySelector(`.card[data-id="${b.id}"]`);
+        if (!card) return;
+        const meta = card.querySelector('.c-meta');
+        if (b.found) {
+          foundCount++;
+          card.disabled = false;
+          const ver = b.version || 'Detected';
+          meta.innerHTML = b.running
+            ? `<span class="run-dot"></span><span>${ver} · Running</span>`
+            : `<span>${ver}</span>`;
+          const want = saved === 'all' || savedSet.includes(b.id);
+          card.classList.toggle('selected', want);
+          if (want) anySelected = true;
+        } else {
+          card.disabled = true;
+          card.classList.remove('selected');
+          meta.textContent = 'Not detected';
+        }
+      });
+
+      if (!anySelected && foundCount > 0) {
+        const firstFound = document.querySelector('.card:not(:disabled)');
+        if (firstFound) firstFound.classList.add('selected');
+      }
+
+      specDot.classList.toggle('live', !!ev.watcherRunning);
+      if (ev.installed) {
+        specText.textContent = `${ev.installedVersion || 'v1.4.4'} · ${ev.watcherRunning ? 'Watcher Active' : 'Installed'} · ${foundCount} build${foundCount === 1 ? '' : 's'} found`;
+      } else {
+        specText.textContent = `${ev.installedVersion || 'v1.4.4'} · Opus 510 kbps · ${foundCount} build${foundCount === 1 ? '' : 's'} found`;
+      }
+
+      if (state === 'idle') updateCtaEnabled();
+      return;
+    }
+
+    if (ev.type === 'folder' && ev.path) {
+      installDir = ev.path;
+      pathBox.textContent = ev.path;
+      pathBox.title = ev.path;
+      return;
+    }
+
+    if (ev.type === 'progress') {
+      prog.classList.add('show');
+      progStage.textContent = ev.message || 'Working…';
+      progPct.textContent = `${ev.pct || 0}%`;
+      barFill.style.width = `${ev.pct || 0}%`;
+      syncHeight();
+      return;
+    }
+
+    if (ev.type === 'done') {
+      state = 'done';
+      appIco.classList.remove('busy');
+      barFill.style.width = '100%';
+      barFill.classList.add('done');
+      progStage.textContent = ev.message || 'Complete';
+      progPct.textContent = '100%';
+      if (ev.detail) {
+        progDetail.textContent = ev.detail;
+        progDetail.classList.add('show');
+        progDetail.classList.remove('err');
+      }
+      if (ev.title) heroTitle.textContent = ev.title;
+      if (ev.subtitle) heroSub.textContent = ev.subtitle;
+      ctaBtn.disabled = false;
+      ctaBtn.classList.remove('danger');
+      ctaBtn.classList.add('success');
+      ctaBtn.textContent = mode === 'uninstall' ? 'Close Setup' : 'Launch Discord & Close';
+      resetBtn.classList.add('show');
+      postNative({ cmd: 'scan' });
+      syncHeight();
+      return;
+    }
+
+    if (ev.type === 'error') {
+      state = 'error';
+      appIco.classList.remove('busy');
+      barFill.classList.add('err');
+      progStage.textContent = ev.message || 'Installation failed';
+      if (ev.detail) {
+        progDetail.textContent = ev.detail;
+        progDetail.classList.add('show', 'err');
+      }
+      ctaBtn.disabled = false;
+      ctaBtn.textContent = 'Retry';
+      resetBtn.classList.add('show');
+      syncHeight();
+    }
+  };
+
+  // Boot: start intro + live PC scan
+  playIntro();
+  postNative({ cmd: 'scan' });
+})();
+</script>
+</body>
+</html>

@@ -17,5 +17,9 @@ dependencies = [
 ]
 
 [[package]]
+name = "phoenix-stereo-setup"
+version = "1.4.4"
+
+[[package]]
 name = "phoenix-stereo-shared"
 version = "1.4.4"

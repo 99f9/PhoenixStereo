@@ -29,29 +29,11 @@ Discord Project Phoenix (and Discord Electron) downmixes microphone capture to m
 
 ## Install
 
-Download a release (or clone this repo) and double-click **`install.bat`** *(auto-elevates as Admin and bypasses PowerShell execution policy)*, or run the PowerShell script directly:
+Download **`PhoenixStereoSetup.exe`** from the [latest GitHub release](https://github.com/99f9/PhoenixStereo/releases/latest) and run it.
 
-```powershell
-.\install.ps1
-```
+The native setup app scans your PC for installed Discord Phoenix builds (Stable, Canary, PTB, Legacy Beta), lets you pick which build(s) to target and your default Opus bitrate (`Auto` / `320k` / `510k`), downloads `phoenix-stereo.exe` and `phoenix_stereo_hook.dll` directly from the latest GitHub release into `%LocalAppData%\PhoenixStereo`, verifies hooks offline, enables silent auto-start with Windows, and launches the background watcher right away.
 
-> If PowerShell blocks local scripts, run `install.bat` or:
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\install.ps1
-> ```
-
-The installer scans your PC for installed Discord Phoenix builds (Stable, Canary, PTB, Legacy Beta), lets you pick which build(s) to target (or **All**), copies the files to `%LocalAppData%\PhoenixStereo`, enables silent startup with Windows, and launches the background watcher right away. If you don't have prebuilt binaries in the folder, it builds them automatically with `cargo`.
-
-To update to the latest GitHub release or change your targeted Discord builds (preserving your settings), double-click **`update.bat`** (also copied into `%LocalAppData%\PhoenixStereo`) or run:
-
-```powershell
-# Update from github.com/99f9/PhoenixStereo (or change target builds)
-.\update.ps1
-
-.\install.ps1 -Channels stable,canary   # non-interactive build selection (or "all")
-.\install.ps1 -Status
-.\install.ps1 -Uninstall
-```
+To **update** to a newer release, change your targeted Discord builds, or **uninstall** cleanly (preserving your `phoenix_stereo.ini` DSP presets), simply run **`PhoenixStereoSetup.exe`** again and switch between **Install / Update / Remove**.
 
 ---
 
@@ -95,7 +77,7 @@ Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the b
 ## Troubleshooting
 
 - **Overlay says `DUAL-MONO`** — your mic or Windows input device is running in 1-channel mono. Switch it to 2-channel 48000 Hz in Windows Sound Settings (or route through VoiceMeeter / GoXLR / a stereo interface) and rejoin the call.
-- **Don't see the overlay?** — press `Alt + Shift + S`, or run `.\install.ps1 -Status` to check if the watcher is active.
+- **Don't see the overlay?** — press `Alt + Shift + S`, or re-run `PhoenixStereoSetup.exe` to check that the watcher is active and your Discord build is targeted.
 - **Need logs?** — check `%LocalAppData%\PhoenixStereo\phoenix_stereo.log`, or run with `--console --verbose`.
 
 ---
@@ -169,6 +151,7 @@ cargo build --release --workspace
 ```
 
 Binaries are written to `target/release/`:
+- `PhoenixStereoSetup.exe`
 - `phoenix-stereo.exe`
 - `phoenix_stereo_hook.dll`
 
