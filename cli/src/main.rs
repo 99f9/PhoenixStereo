@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use phoenix_stereo_shared::{
     calc_stolen_len, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
     updater::{self, UpdateCheckResult},
-    StereoConfig, MAX_GAIN_DB, MIN_GAIN_DB,
+    StereoConfig, UiTheme, MAX_GAIN_DB, MIN_GAIN_DB,
 };
 use win32::*;
 
@@ -179,6 +179,7 @@ struct ConfigOverrides {
     voice_msg_bitrate_kbps: Option<u16>,
     ui_enabled: Option<bool>,
     ui_minimized: Option<bool>,
+    ui_theme: Option<UiTheme>,
     verbose_stats: Option<bool>,
     reset_config: bool,
 }
@@ -229,6 +230,9 @@ impl ConfigOverrides {
         }
         if let Some(v) = self.ui_minimized {
             cfg.ui_minimized = v;
+        }
+        if let Some(v) = self.ui_theme {
+            cfg.ui_theme = v;
         }
         if let Some(v) = self.verbose_stats {
             cfg.verbose_stats = v;
@@ -307,6 +311,7 @@ fn print_help() {
            --all-channels      Target all Discord Phoenix builds (Stable/Canary/PTB/Beta)\n\
            --no-ui             Disable the in-app docked overlay UI\n\
            --expanded          Start the overlay UI expanded instead of minimized pill\n\
+           --theme <NAME>      Overlay UI theme: mana (default), field, rack, dac, rack_rotary\n\
            --verbose           Log periodic per-frame PCM/Opus stereo diagnostics\n\
            --reset-config      Reset phoenix_stereo.ini to defaults before applying flags\n\
            --in-process        Only target Phoenix Discord/PTB/Canary (skip `discord_media.exe`)\n\
@@ -320,9 +325,6 @@ fn print_help() {
            Scroll sliders      Fine-tune Gain / Width / Balance / 3-Band EQ\n\
            Double-click slider Reset slider to default\n\
            Alt+Shift+S         Hide / show overlay\n\
-           Alt+Shift+T         Toggle stereo ON / OFF\n\
-           Alt+Shift+B         Toggle gain boost\n\
-           Alt+Shift+P         Cycle audio profile (Clean / Vocal / Music / Boost)\n\
            Right-click pill    Hide overlay completely",
         updater::APP_VERSION
     );
@@ -396,6 +398,15 @@ fn parse_args() -> Result<Args, String> {
             "--ui" => args.overrides.ui_enabled = Some(true),
             "--expanded" => args.overrides.ui_minimized = Some(false),
             "--minimized" => args.overrides.ui_minimized = Some(true),
+            "--theme" => {
+                let val = it.next().ok_or_else(|| {
+                    "--theme requires mana, field, rack, dac, or rack_rotary".to_string()
+                })?;
+                let theme = UiTheme::from_key(&val).ok_or_else(|| {
+                    format!("invalid theme '{val}' (expected mana, field, rack, dac, or rack_rotary)")
+                })?;
+                args.overrides.ui_theme = Some(theme);
+            }
             "--verbose" => args.overrides.verbose_stats = Some(true),
             "--reset-config" => args.overrides.reset_config = true,
             "--in-process" => args.in_process_only = true,
@@ -1078,11 +1089,11 @@ fn main() {
 
     if cli_output {
         let ui_desc = if !cfg.ui_enabled {
-            "OFF"
+            "OFF".to_string()
         } else if cfg.ui_minimized {
-            "ON (Tokyo Night · minimized pill · Alt+Shift+S)"
+            format!("ON ({} · minimized pill · Alt+Shift+S)", cfg.ui_theme.label())
         } else {
-            "ON (Tokyo Night · expanded · Alt+Shift+S)"
+            format!("ON ({} · expanded · Alt+Shift+S)", cfg.ui_theme.label())
         };
 
         println!("============================================================");

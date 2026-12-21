@@ -943,7 +943,7 @@ pub const GATE_OFF_DB: i16 = -60;
 pub const MAX_GATE_DB: i16 = -15;
 pub const MAX_HAAS_MS: u8 = 20;
 
-/// Built-in 1-click DSP profiles (can also be cycled live with `Alt+Shift+P`).
+/// Built-in 1-click DSP profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioProfile {
     Clean,
@@ -1059,6 +1059,105 @@ impl AudioProfile {
     }
 }
 
+/// Selectable overlay UI visual themes (persisted in `phoenix_stereo.ini` as `ui_theme`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    /// 01 · Discord Mana Native (default)
+    #[default]
+    Mana,
+    /// 02 · Teenage Engineering Field OLED
+    FieldOled,
+    /// 04 · 19" Analog VU Rack
+    AnalogVu,
+    /// 18 · Hi-Fi Desktop DAC / OLED (Rotary)
+    DacOled,
+    /// 04+ · 19" Analog VU Rack with Rotary Potentiometer
+    AnalogRotary,
+}
+
+impl UiTheme {
+    pub const ALL: [Self; 5] = [
+        Self::Mana,
+        Self::FieldOled,
+        Self::AnalogVu,
+        Self::DacOled,
+        Self::AnalogRotary,
+    ];
+
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Mana => "mana",
+            Self::FieldOled => "field",
+            Self::AnalogVu => "rack",
+            Self::DacOled => "dac",
+            Self::AnalogRotary => "rack_rotary",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mana" | "01" | "1" | "discord" | "default" => Some(Self::Mana),
+            "field" | "oled" | "02" | "2" | "field_oled" => Some(Self::FieldOled),
+            "rack" | "vu" | "04" | "4" | "analog" | "analog_vu" => Some(Self::AnalogVu),
+            "dac" | "18" | "dac_oled" | "monolith" => Some(Self::DacOled),
+            "rack_rotary" | "vu_rotary" | "analog_rotary" | "rotary" | "04r" => {
+                Some(Self::AnalogRotary)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Mana => "Mana",
+            Self::FieldOled => "OLED",
+            Self::AnalogVu => "VU",
+            Self::DacOled => "DAC",
+            Self::AnalogRotary => "VU+Rot",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mana => "Discord Mana",
+            Self::FieldOled => "Field OLED",
+            Self::AnalogVu => "Analog VU Rack",
+            Self::DacOled => "DAC OLED",
+            Self::AnalogRotary => "VU Rack Rotary",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Mana => Self::FieldOled,
+            Self::FieldOled => Self::AnalogVu,
+            Self::AnalogVu => Self::DacOled,
+            Self::DacOled => Self::AnalogRotary,
+            Self::AnalogRotary => Self::Mana,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Mana => Self::AnalogRotary,
+            Self::FieldOled => Self::Mana,
+            Self::AnalogVu => Self::FieldOled,
+            Self::DacOled => Self::AnalogVu,
+            Self::AnalogRotary => Self::DacOled,
+        }
+    }
+
+    #[inline]
+    pub const fn uses_rotary(self) -> bool {
+        matches!(self, Self::DacOled | Self::AnalogRotary)
+    }
+
+    #[inline]
+    pub const fn uses_analog_vu(self) -> bool {
+        matches!(self, Self::AnalogVu | Self::AnalogRotary)
+    }
+}
+
 /// Runtime audio, DSP & overlay UI settings persisted in `phoenix_stereo.ini`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StereoConfig {
@@ -1068,7 +1167,7 @@ pub struct StereoConfig {
     pub bitrate_kbps: u16,
     /// Built-in microphone volume boost/cut in dB (-12..=+30, default 0 dB).
     pub gain_db: i16,
-    /// Remembered gain level for the global `Alt+Shift+B` boost hotkey (default +12 dB).
+    /// Remembered gain level (legacy INI field, kept for backward config compatibility).
     pub boost_hotkey_db: i16,
     /// Mid/Side stereo width in percent (0 = mono, 100 = normal, 200 = extra wide).
     pub stereo_width: u16,
@@ -1118,6 +1217,8 @@ pub struct StereoConfig {
     pub ui_enabled: bool,
     /// Start the overlay UI collapsed to a compact status pill.
     pub ui_minimized: bool,
+    /// Overlay UI visual design/theme (`mana`, `field`, `rack`, `dac`, `rack_rotary`).
+    pub ui_theme: UiTheme,
     /// Dock offset relative to Discord Phoenix client bottom-left (pixels at 96 DPI).
     pub ui_offset_x: i32,
     pub ui_offset_y: i32,
@@ -1156,6 +1257,7 @@ impl Default for StereoConfig {
             voice_msg_bitrate_kbps: 128,
             ui_enabled: true,
             ui_minimized: true,
+            ui_theme: UiTheme::Mana,
             ui_offset_x: 12,
             ui_offset_y: 86,
             verbose_stats: false,
@@ -1196,6 +1298,7 @@ impl StereoConfig {
              voice_msg_bitrate_kbps={}\n\
              ui_enabled={}\n\
              ui_minimized={}\n\
+             ui_theme={}\n\
              ui_offset_x={}\n\
              ui_offset_y={}\n\
              verbose_stats={}\n",
@@ -1231,6 +1334,7 @@ impl StereoConfig {
             self.voice_msg_bitrate_kbps.clamp(64, 510),
             self.ui_enabled,
             self.ui_minimized,
+            self.ui_theme.as_key(),
             self.ui_offset_x,
             self.ui_offset_y,
             self.verbose_stats,
@@ -1336,6 +1440,11 @@ impl StereoConfig {
                     }
                     "ui_enabled" => cfg.ui_enabled = as_bool,
                     "ui_minimized" => cfg.ui_minimized = as_bool,
+                    "ui_theme" => {
+                        if let Some(t) = UiTheme::from_key(val) {
+                            cfg.ui_theme = t;
+                        }
+                    }
                     "ui_offset_x" => {
                         if let Ok(n) = val.parse::<i32>() {
                             cfg.ui_offset_x = n;
@@ -1583,6 +1692,7 @@ mod tests {
             voice_msg_bitrate_kbps: 256,
             ui_enabled: true,
             ui_minimized: false,
+            ui_theme: UiTheme::AnalogRotary,
             ui_offset_x: 42,
             ui_offset_y: 120,
             verbose_stats: true,

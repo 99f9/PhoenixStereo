@@ -112,6 +112,94 @@ pub const IDC_SIZEALL: *const u16 = 32646usize as *const u16;
 // GDI constants
 pub const TRANSPARENT: i32 = 1;
 pub const PS_SOLID: i32 = 0;
+
+// GDI+ Flat API constants & startup input (builtin gdiplus.dll — zero external crates)
+pub type GpGraphics = *mut c_void;
+pub type GpBrush = *mut c_void;
+pub type GpPen = *mut c_void;
+pub type GpPath = *mut c_void;
+
+pub const GP_SMOOTHING_ANTIALIAS: i32 = 4;
+pub const GP_PIXEL_OFFSET_HALF: i32 = 4;
+pub const GP_UNIT_PIXEL: i32 = 2;
+pub const GP_LINE_CAP_ROUND: i32 = 2;
+pub const GP_FILL_MODE_ALTERNATE: i32 = 0;
+
+#[repr(C)]
+pub struct GdiplusStartupInput {
+    pub gdiplus_version: u32,
+    pub debug_event_callback: *const c_void,
+    pub suppress_background_thread: BOOL,
+    pub suppress_external_codecs: BOOL,
+}
+
+#[link(name = "gdiplus")]
+unsafe extern "system" {
+    pub fn GdiplusStartup(
+        token: *mut usize,
+        input: *const GdiplusStartupInput,
+        output: *mut c_void,
+    ) -> i32;
+    pub fn GdiplusShutdown(token: usize);
+    pub fn GdipCreateFromHDC(hdc: HDC, graphics: *mut GpGraphics) -> i32;
+    pub fn GdipDeleteGraphics(graphics: GpGraphics) -> i32;
+    pub fn GdipSetSmoothingMode(graphics: GpGraphics, smoothingMode: i32) -> i32;
+    pub fn GdipSetPixelOffsetMode(graphics: GpGraphics, pixelOffsetMode: i32) -> i32;
+    pub fn GdipCreateSolidFill(color: u32, brush: *mut GpBrush) -> i32;
+    pub fn GdipDeleteBrush(brush: GpBrush) -> i32;
+    pub fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut GpPen) -> i32;
+    pub fn GdipSetPenStartCap(pen: GpPen, startCap: i32) -> i32;
+    pub fn GdipSetPenEndCap(pen: GpPen, endCap: i32) -> i32;
+    pub fn GdipDeletePen(pen: GpPen) -> i32;
+    pub fn GdipFillEllipse(
+        graphics: GpGraphics,
+        brush: GpBrush,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> i32;
+    pub fn GdipDrawEllipse(
+        graphics: GpGraphics,
+        pen: GpPen,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> i32;
+    pub fn GdipDrawLine(
+        graphics: GpGraphics,
+        pen: GpPen,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> i32;
+    pub fn GdipDrawArc(
+        graphics: GpGraphics,
+        pen: GpPen,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        startAngle: f32,
+        sweepAngle: f32,
+    ) -> i32;
+    pub fn GdipCreatePath(brushMode: i32, path: *mut GpPath) -> i32;
+    pub fn GdipDeletePath(path: GpPath) -> i32;
+    pub fn GdipAddPathArc(
+        path: GpPath,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        startAngle: f32,
+        sweepAngle: f32,
+    ) -> i32;
+    pub fn GdipClosePathFigure(path: GpPath) -> i32;
+    pub fn GdipFillPath(graphics: GpGraphics, brush: GpBrush, path: GpPath) -> i32;
+    pub fn GdipDrawPath(graphics: GpGraphics, pen: GpPen, path: GpPath) -> i32;
+}
 pub const NULL_PEN: i32 = 8;
 pub const NULL_BRUSH: i32 = 5;
 pub const DC_BRUSH: i32 = 18;
@@ -390,6 +478,12 @@ unsafe extern "system" {
     ) -> BOOL;
     pub fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
     pub fn Rectangle(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
+    pub fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
+    pub fn LineTo(hdc: HDC, x: i32, y: i32) -> BOOL;
+    pub fn Polyline(hdc: HDC, apt: *const POINT, cpt: i32) -> BOOL;
+    pub fn SaveDC(hdc: HDC) -> i32;
+    pub fn RestoreDC(hdc: HDC, nSavedDC: i32) -> BOOL;
+    pub fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
     pub fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;

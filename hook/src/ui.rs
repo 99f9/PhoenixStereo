@@ -1,14 +1,16 @@
-//! Native Tokyo-Night docked overlay UI for `phoenix_stereo_hook.dll`.
+//! Native multi-theme docked overlay UI for `phoenix_stereo_hook.dll`.
 //!
 //! Runs on a dedicated Win32 GUI thread inside `Discord.exe` as a non-activating popup
 //! owned by Discord Phoenix's main window (`GWLP_HWNDPARENT`):
-//!   - Live L/R peak meters, L/R phase correlation meter, real-time encoded kbps readout
+//!   - 5 selectable live themes persisted in `phoenix_stereo.ini` (`ui_theme`):
+//!       * 01 Discord Mana Native (default)
+//!       * 02 Teenage Engineering Field OLED (24-segment LED ladder + OLED)
+//!       * 04 19" Analog VU Studio Rack (twin animated needle VU meters + rack screws)
+//!       * 18 Hi-Fi Desktop DAC / OLED (big amber OLED + interactive rotary gain knob)
+//!       * 04+ Analog VU Rack Rotary (twin needle VU meters + interactive rotary gain knob)
 //!   - One-click Windows WASAPI capture format check (warns if Mono / non-48 kHz; opens mmsys.cpl)
-//!   - 3 clean tabs (`Main` | `DSP` | `Codec`):
-//!       * Main : Master switch, 4 named profiles (Clean/Vocal/Music/Boost), dB booster, hotkeys
-//!       * DSP  : Stereo Width, Swap L/R, Balance, Haas widener, 3-Band EQ, HPF, Gate, Compressor, Hard Clip
-//!       * Codec: 7 Opus/APM toggles + Sound Settings & Check Updates tools
-//!   - Global hotkeys: `Alt+Shift+S` (hide/show), `Alt+Shift+T` (stereo), `Alt+Shift+B` (boost), `Alt+Shift+P` (profile)
+//!   - 3 clean tabs (`Main` | `DSP` | `Codec`)
+//!   - Global hotkey: `Alt+Shift+S` (hide/show)
 //!   - In-app 1-click Auto-Updater screen (`Download & Install`)
 
 use core::ffi::c_void;
@@ -16,7 +18,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use phoenix_stereo_shared::{
     updater::{self, UpdateImportance, UpdateInfo},
-    AudioProfile, StereoConfig, GATE_OFF_DB, MAX_EQ_DB, MAX_GAIN_DB, MIN_EQ_DB, MIN_GAIN_DB,
+    AudioProfile, StereoConfig, UiTheme, GATE_OFF_DB, MAX_EQ_DB, MAX_GAIN_DB, MIN_EQ_DB,
+    MIN_GAIN_DB,
 };
 
 use crate::wasapi::{self, WasapiMicInfo};
@@ -93,9 +96,6 @@ const TIMER_SYNC: usize = 1;
 const TIMER_TELEMETRY: usize = 2;
 
 const HOTKEY_TOGGLE_UI: i32 = 0x5354; // Alt+Shift+S
-const HOTKEY_TOGGLE_STEREO: i32 = 0x5355; // Alt+Shift+T
-const HOTKEY_TOGGLE_BOOST: i32 = 0x5356; // Alt+Shift+B
-const HOTKEY_CYCLE_PROFILE: i32 = 0x5357; // Alt+Shift+P
 
 const PILL_W: i32 = 186;
 const PILL_H: i32 = 32;
@@ -126,22 +126,128 @@ const TOGGLE_LABELS: [&str; 9] = [
     "Voice Messages Stereo",
 ];
 
-const COL_BG: COLORREF = rgb(0x16, 0x17, 0x22);
-const COL_SURFACE: COLORREF = rgb(0x1F, 0x22, 0x33);
-const COL_INSET: COLORREF = rgb(0x12, 0x13, 0x1C);
-const COL_HOVER: COLORREF = rgb(0x29, 0x2E, 0x44);
-const COL_BORDER: COLORREF = rgb(0x2F, 0x35, 0x4F);
-const COL_TEXT: COLORREF = rgb(0xC0, 0xCA, 0xF5);
-const COL_BRIGHT: COLORREF = rgb(0xEB, 0xF0, 0xFF);
-const COL_MUTED: COLORREF = rgb(0x78, 0x7C, 0x99);
-const COL_SUBTLE: COLORREF = rgb(0x56, 0x5F, 0x89);
-const COL_SKY: COLORREF = rgb(0x7A, 0xA2, 0xF7);
-const COL_PURPLE: COLORREF = rgb(0xBB, 0x9A, 0xF7);
-const COL_ROSE: COLORREF = rgb(0xF7, 0x76, 0x8E);
-const COL_LIME: COLORREF = rgb(0x9E, 0xCE, 0x6A);
-const COL_GOLD: COLORREF = rgb(0xE0, 0xAF, 0x68);
-const COL_TRACK_OFF: COLORREF = rgb(0x36, 0x3D, 0x59);
 const COL_WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    bg: COLORREF,
+    surface: COLORREF,
+    inset: COLORREF,
+    hover: COLORREF,
+    border: COLORREF,
+    text: COLORREF,
+    bright: COLORREF,
+    muted: COLORREF,
+    subtle: COLORREF,
+    sky: COLORREF,
+    purple: COLORREF,
+    rose: COLORREF,
+    lime: COLORREF,
+    gold: COLORREF,
+    track_off: COLORREF,
+    on_accent: COLORREF,
+    hdr_bg: COLORREF,
+    card_r: i32,
+    btn_r: i32,
+    keycap_lip: bool,
+}
+
+fn theme_palette(theme: UiTheme) -> ThemePalette {
+    match theme {
+        // 01 · Discord Mana Native (Default)
+        UiTheme::Mana => ThemePalette {
+            bg: rgb(0x11, 0x12, 0x14),
+            surface: rgb(0x1A, 0x1B, 0x1E),
+            inset: rgb(0x0E, 0x0F, 0x12),
+            hover: rgb(0x2B, 0x2D, 0x31),
+            border: rgb(0x2D, 0x30, 0x37),
+            text: rgb(0xDB, 0xDE, 0xE1),
+            bright: rgb(0xF2, 0xF3, 0xF5),
+            muted: rgb(0x94, 0x9B, 0xA4),
+            subtle: rgb(0x6D, 0x6F, 0x78),
+            sky: rgb(0x58, 0x65, 0xF2),     // Discord Blurple
+            purple: rgb(0x58, 0x65, 0xF2),  // Discord Blurple
+            rose: rgb(0xF2, 0x3F, 0x43),    // Discord Red
+            lime: rgb(0x23, 0xA5, 0x5A),    // Discord Emerald
+            gold: rgb(0xF0, 0xB2, 0x32),    // Discord Amber
+            track_off: rgb(0x4E, 0x50, 0x58),
+            on_accent: rgb(0xFF, 0xFF, 0xFF),
+            hdr_bg: rgb(0x18, 0x19, 0x1D),
+            card_r: 8,
+            btn_r: 5,
+            keycap_lip: false,
+        },
+        // 02 · Teenage Engineering Field OLED
+        UiTheme::FieldOled => ThemePalette {
+            bg: rgb(0x18, 0x18, 0x1A),
+            surface: rgb(0x22, 0x22, 0x25),
+            inset: rgb(0x0A, 0x0A, 0x0C),
+            hover: rgb(0x2F, 0x2F, 0x34),
+            border: rgb(0x3A, 0x3A, 0x40),
+            text: rgb(0xE8, 0xE8, 0xE2),
+            bright: rgb(0xF5, 0xF5, 0xEE),
+            muted: rgb(0x8E, 0x8E, 0x88),
+            subtle: rgb(0x62, 0x62, 0x5E),
+            sky: rgb(0xFF, 0x55, 0x00),     // TE Safety Orange
+            purple: rgb(0xF2, 0xC9, 0x4C),  // TE Ochre Yellow
+            rose: rgb(0xFF, 0x3B, 0x30),    // Signal Red
+            lime: rgb(0x4A, 0xDE, 0x80),    // LED Mint
+            gold: rgb(0xF2, 0xC9, 0x4C),    // LED Yellow
+            track_off: rgb(0x3B, 0x3B, 0x42),
+            on_accent: rgb(0x11, 0x11, 0x12),
+            hdr_bg: rgb(0x22, 0x22, 0x25),
+            card_r: 4,
+            btn_r: 3,
+            keycap_lip: true,
+        },
+        // 04 · 19" Analog VU Studio Rack (and 04+ Rotary copy)
+        UiTheme::AnalogVu | UiTheme::AnalogRotary => ThemePalette {
+            bg: rgb(0x1B, 0x1E, 0x23),
+            surface: rgb(0x23, 0x27, 0x2E),
+            inset: rgb(0x11, 0x13, 0x16),
+            hover: rgb(0x30, 0x36, 0x40),
+            border: rgb(0x3B, 0x41, 0x4B),
+            text: rgb(0xD8, 0xD5, 0xCC),
+            bright: rgb(0xED, 0xEA, 0xE1),
+            muted: rgb(0x8D, 0x93, 0x9E),
+            subtle: rgb(0x61, 0x67, 0x73),
+            sky: rgb(0xF5, 0xB9, 0x51),     // Warm VU Amber
+            purple: rgb(0xF5, 0xB9, 0x51),  // Warm VU Amber
+            rose: rgb(0xE5, 0x48, 0x4D),    // Peak Crimson
+            lime: rgb(0x46, 0xC9, 0x78),    // Console Emerald
+            gold: rgb(0xF5, 0xB9, 0x51),    // Warm Amber
+            track_off: rgb(0x3A, 0x40, 0x4A),
+            on_accent: rgb(0x16, 0x12, 0x0B),
+            hdr_bg: rgb(0x26, 0x2B, 0x33),
+            card_r: 5,
+            btn_r: 3,
+            keycap_lip: false,
+        },
+        // 18 · Hi-Fi Desktop DAC / OLED Monolith
+        UiTheme::DacOled => ThemePalette {
+            bg: rgb(0x0D, 0x0E, 0x11),
+            surface: rgb(0x14, 0x16, 0x1B),
+            inset: rgb(0x06, 0x07, 0x09),
+            hover: rgb(0x1E, 0x21, 0x29),
+            border: rgb(0x2A, 0x2D, 0x36),
+            text: rgb(0xD4, 0xD6, 0xDC),
+            bright: rgb(0xF4, 0xF4, 0xF5),
+            muted: rgb(0x8B, 0x8F, 0x99),
+            subtle: rgb(0x55, 0x59, 0x63),
+            sky: rgb(0xF5, 0x9E, 0x0B),     // OLED Amber
+            purple: rgb(0xFC, 0xD3, 0x4D),  // OLED Amber Hi
+            rose: rgb(0xF4, 0x3F, 0x5E),    // Clip Crimson
+            lime: rgb(0x34, 0xD3, 0x99),    // Active Mint
+            gold: rgb(0xFC, 0xD3, 0x4D),    // OLED Gold
+            track_off: rgb(0x2B, 0x2E, 0x38),
+            on_accent: rgb(0x17, 0x0F, 0x02),
+            hdr_bg: rgb(0x12, 0x14, 0x19),
+            card_r: 10,
+            btn_r: 6,
+            keycap_lip: false,
+        },
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tabs, Sliders & Hit-testing
@@ -152,6 +258,7 @@ enum Tab {
     Main = 0,
     Dsp = 1,
     Codec = 2,
+    Theme = 3,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +276,7 @@ enum HitZone {
     None,
     PillBody,
     HeaderDrag,
+    HeaderThemeCycle,
     BtnMinimize,
     BtnHide,
     UpdateHeaderPill,
@@ -179,7 +287,12 @@ enum HitZone {
     MasterToggle,
     ProfileBtn(usize),
     GainPreset(usize),
+    RotaryGain,
     HardClipToggle,
+    SoftLimBtn,
+    HardLimBtn,
+    GainResetBtn,
+    ThemeBtn(usize),
     // DSP tab
     SwapLrToggle,
     HaasPreset(usize),
@@ -337,6 +450,8 @@ struct UiState {
     telemetry: TelemetrySnapshot,
     meter_l: f32,
     meter_r: f32,
+    vu_l: f32,
+    vu_r: f32,
     peak_hold_l: f32,
     peak_hold_r: f32,
     smooth_corr: f32,
@@ -349,6 +464,9 @@ struct UiState {
     tracking_mouse: bool,
     dragging_window: bool,
     dragging_slider: Option<SliderKind>,
+    dragging_rotary: bool,
+    rotary_start_y: i32,
+    rotary_start_gain: i16,
     drag_moved: bool,
     drag_start_cursor: POINT,
     drag_start_offset_x: i32,
@@ -393,6 +511,8 @@ impl UiState {
             telemetry: snap,
             meter_l: 0.0,
             meter_r: 0.0,
+            vu_l: 0.0,
+            vu_r: 0.0,
             peak_hold_l: 0.0,
             peak_hold_r: 0.0,
             smooth_corr: 0.0,
@@ -405,6 +525,9 @@ impl UiState {
             tracking_mouse: false,
             dragging_window: false,
             dragging_slider: None,
+            dragging_rotary: false,
+            rotary_start_y: 0,
+            rotary_start_gain: 0,
             drag_moved: false,
             drag_start_cursor: POINT::default(),
             drag_start_offset_x: 0,
@@ -485,6 +608,30 @@ impl UiState {
         }
     }
 
+    #[inline]
+    fn pal(&self) -> ThemePalette {
+        theme_palette(self.cfg.ui_theme)
+    }
+
+    unsafe fn apply_theme(&mut self, theme: UiTheme) {
+        if self.cfg.ui_theme == theme {
+            return;
+        }
+        self.cfg.ui_theme = theme;
+        self.hover = HitZone::None;
+        let border = self.pal().border;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border as *const COLORREF) as *const c_void,
+                core::mem::size_of::<COLORREF>() as DWORD,
+            );
+        }
+        self.commit_config();
+        self.show_toast(format!("Theme: {}", theme.label()));
+    }
+
     fn commit_config(&mut self) {
         self.slider_dirty = false;
         if self.cfg.gain_db > 0 {
@@ -501,13 +648,16 @@ impl UiState {
             return HitZone::None;
         }
 
+        if !self.is_critical_update() && in_rect(lx, ly, 230, 9, 254, 33) {
+            return HitZone::HeaderThemeCycle;
+        }
         if !self.is_critical_update() && in_rect(lx, ly, 258, 9, 282, 33) {
             return HitZone::BtnMinimize;
         }
         if in_rect(lx, ly, 286, 9, 310, 33) {
             return HitZone::BtnHide;
         }
-        if !self.update_screen && self.update_info.is_some() && in_rect(lx, ly, 156, 11, 248, 30) {
+        if !self.update_screen && self.update_info.is_some() && in_rect(lx, ly, 138, 11, 224, 30) {
             return HitZone::UpdateHeaderPill;
         }
         if in_rect(lx, ly, 0, 0, PANEL_W, 40) {
@@ -545,46 +695,105 @@ impl UiState {
             return HitZone::WasapiStrip;
         }
 
-        // 3-Tab bar (y = 138..164)
-        if in_rect(lx, ly, 12, 138, 108, 164) {
+        // 4-Tab bar (y = 138..164): Main | DSP | Codec | Theme
+        if in_rect(lx, ly, 12, 138, 83, 164) {
             return HitZone::TabBtn(Tab::Main);
         }
-        if in_rect(lx, ly, 112, 138, 208, 164) {
+        if in_rect(lx, ly, 87, 138, 158, 164) {
             return HitZone::TabBtn(Tab::Dsp);
         }
-        if in_rect(lx, ly, 212, 138, 308, 164) {
+        if in_rect(lx, ly, 162, 138, 233, 164) {
             return HitZone::TabBtn(Tab::Codec);
+        }
+        if in_rect(lx, ly, 237, 138, 308, 164) {
+            return HitZone::TabBtn(Tab::Theme);
         }
 
         match self.tab {
             Tab::Main => {
-                // Master Stereo card (y = 170..208)
-                if in_rect(lx, ly, 12, 170, 308, 208) {
-                    return HitZone::MasterToggle;
-                }
-                // 4 Profile pills (y = 236..258)
-                let pw = 66;
-                let pgap = 5;
-                for i in 0..AudioProfile::ALL.len() {
-                    let bx = 20 + (i as i32) * (pw + pgap);
-                    if in_rect(lx, ly, bx, 236, bx + pw, 258) {
-                        return HitZone::ProfileBtn(i);
+                if self.cfg.ui_theme.uses_rotary() {
+                    // Master Stereo card (y = 172..212)
+                    if in_rect(lx, ly, 12, 172, 308, 212) {
+                        return HitZone::MasterToggle;
                     }
-                }
-                // Volume Booster card (y = 270..364)
-                if in_rect(lx, ly, 126, 276, 184, 294) {
-                    return HitZone::HardClipToggle;
-                }
-                let btn_w = 52;
-                let btn_gap = 5;
-                for i in 0..GAIN_PRESETS.len() {
-                    let bx = 20 + (i as i32) * (btn_w + btn_gap);
-                    if in_rect(lx, ly, bx, 302, bx + btn_w, 324) {
-                        return HitZone::GainPreset(i);
+                    // Spacious Rotary Gain Stage (y = 220..348)
+                    if in_rect(lx, ly, 18, 226, 130, 340) {
+                        return HitZone::RotaryGain;
                     }
-                }
-                if in_rect(lx, ly, 16, 330, 304, 358) {
-                    return HitZone::Slider(SliderKind::Gain);
+                    // Header 0 dB reset pill (x = 256..299, y = 226..242)
+                    if self.cfg.gain_db != 0 && in_rect(lx, ly, 256, 226, 299, 242) {
+                        return HitZone::GainResetBtn;
+                    }
+                    // Row 1: SOFT LIM | HARD CLIP segmented switch (y = 248..274)
+                    if in_rect(lx, ly, 138, 248, 217, 274) {
+                        return HitZone::SoftLimBtn;
+                    }
+                    if in_rect(lx, ly, 221, 248, 299, 274) {
+                        return HitZone::HardLimBtn;
+                    }
+                    // Row 2: HPF 80Hz | COMPRESS preamp switches (y = 280..306)
+                    if in_rect(lx, ly, 138, 280, 217, 306) {
+                        return HitZone::HpfToggle;
+                    }
+                    if in_rect(lx, ly, 221, 280, 299, 306) {
+                        return HitZone::CompToggle;
+                    }
+                    // Profiles card (y = 356..408 -> pills y = 378..401)
+                    let pw = 66;
+                    let pgap = 5;
+                    for i in 0..AudioProfile::ALL.len() {
+                        let bx = 20 + (i as i32) * (pw + pgap);
+                        if in_rect(lx, ly, bx, 378, bx + pw, 401) {
+                            return HitZone::ProfileBtn(i);
+                        }
+                    }
+                    // Quick Voice Bitrate card (y = 416..468 -> pills y = 439..461)
+                    let bw = 44;
+                    let bgap = 4;
+                    for i in 0..BITRATE_PRESETS.len() {
+                        let bx = 18 + (i as i32) * (bw + bgap);
+                        if in_rect(lx, ly, bx, 439, bx + bw, 461) {
+                            return HitZone::BitratePreset(i);
+                        }
+                    }
+                } else {
+                    // Master Stereo card (y = 172..214)
+                    if in_rect(lx, ly, 12, 172, 308, 214) {
+                        return HitZone::MasterToggle;
+                    }
+                    // Profiles card (y = 222..276 -> pills y = 246..269)
+                    let pw = 66;
+                    let pgap = 5;
+                    for i in 0..AudioProfile::ALL.len() {
+                        let bx = 20 + (i as i32) * (pw + pgap);
+                        if in_rect(lx, ly, bx, 246, bx + pw, 269) {
+                            return HitZone::ProfileBtn(i);
+                        }
+                    }
+                    // Volume Booster card (y = 284..394)
+                    if in_rect(lx, ly, 126, 291, 184, 309) {
+                        return HitZone::HardClipToggle;
+                    }
+                    let btn_w = 52;
+                    let btn_gap = 5;
+                    for i in 0..GAIN_PRESETS.len() {
+                        let bx = 20 + (i as i32) * (btn_w + btn_gap);
+                        if in_rect(lx, ly, bx, 318, bx + btn_w, 342) {
+                            return HitZone::GainPreset(i);
+                        }
+                    }
+                    if in_rect(lx, ly, 16, 348, 304, 376) {
+                        return HitZone::Slider(SliderKind::Gain);
+                    }
+                    // Quick Voice Bitrate card (y = 402..464 -> pills y = 428..453)
+                    let bw = 44;
+                    let bgap = 4;
+                    for i in 0..BITRATE_PRESETS.len() {
+                        let bx = 18 + (i as i32) * (bw + bgap);
+                        if in_rect(lx, ly, bx, 428, bx + bw, 453) {
+                            return HitZone::BitratePreset(i);
+                        }
+                    }
                 }
             }
             Tab::Dsp => {
@@ -664,6 +873,15 @@ impl UiState {
                 }
                 if in_rect(lx, ly, 210, 406, 302, 432) {
                     return HitZone::CheckUpdateBtn;
+                }
+            }
+            Tab::Theme => {
+                // 5 Theme cards stacked cleanly (y = 172..417, each 44px + 5px gap)
+                for i in 0..UiTheme::ALL.len() {
+                    let cy = 172 + (i as i32) * 49;
+                    if in_rect(lx, ly, 12, cy, 308, cy + 44) {
+                        return HitZone::ThemeBtn(i);
+                    }
                 }
             }
         }
@@ -775,7 +993,7 @@ impl UiState {
                 SetTimer(
                     self.hwnd,
                     TIMER_TELEMETRY,
-                    if fast { 50 } else { 400 },
+                    if fast { 22 } else { 400 },
                     core::ptr::null(),
                 );
             }
@@ -940,29 +1158,29 @@ impl UiState {
         };
 
         let next_l = if target_l > self.meter_l {
-            target_l
+            self.meter_l + (target_l - self.meter_l) * 0.65
         } else {
-            self.meter_l * 0.78
+            self.meter_l * 0.88
         };
         let next_r = if target_r > self.meter_r {
-            target_r
+            self.meter_r + (target_r - self.meter_r) * 0.65
         } else {
-            self.meter_r * 0.78
+            self.meter_r * 0.88
         };
         let next_hl = if next_l >= self.peak_hold_l {
             next_l
         } else {
-            (self.peak_hold_l - 0.012).max(0.0)
+            (self.peak_hold_l - 0.006).max(0.0)
         };
         let next_hr = if next_r >= self.peak_hold_r {
             next_r
         } else {
-            (self.peak_hold_r - 0.012).max(0.0)
+            (self.peak_hold_r - 0.006).max(0.0)
         };
         let next_corr = if snap.active {
-            self.smooth_corr * 0.7 + snap.correlation * 0.3
+            self.smooth_corr * 0.82 + snap.correlation * 0.18
         } else {
-            self.smooth_corr * 0.8
+            self.smooth_corr * 0.88
         };
 
         let (u_chk, u_dl, u_stg, u_inst, u_fail, upd_msg) = crate::update_status_snapshot();
@@ -975,11 +1193,15 @@ impl UiState {
             self.toast_text.clear();
         }
 
-        let meter_changed = (next_l - self.meter_l).abs() > 0.008
-            || (next_r - self.meter_r).abs() > 0.008
-            || (next_hl - self.peak_hold_l).abs() > 0.008
-            || (next_hr - self.peak_hold_r).abs() > 0.008
-            || (next_corr - self.smooth_corr).abs() > 0.015;
+        let next_vu_l = self.vu_l + (next_l - self.vu_l) * 0.22;
+        let next_vu_r = self.vu_r + (next_r - self.vu_r) * 0.22;
+        let meter_changed = (next_l - self.meter_l).abs() > 0.004
+            || (next_r - self.meter_r).abs() > 0.004
+            || (next_vu_l - self.vu_l).abs() > 0.002
+            || (next_vu_r - self.vu_r).abs() > 0.002
+            || (next_hl - self.peak_hold_l).abs() > 0.004
+            || (next_hr - self.peak_hold_r).abs() > 0.004
+            || (next_corr - self.smooth_corr).abs() > 0.01;
         let state_changed = snap.active != self.last_active
             || snap.clipping != self.last_clipping
             || snap.gate_closed != self.last_gate_closed
@@ -993,6 +1215,8 @@ impl UiState {
 
         self.meter_l = if next_l < 0.004 { 0.0 } else { next_l };
         self.meter_r = if next_r < 0.004 { 0.0 } else { next_r };
+        self.vu_l = if next_vu_l < 0.003 { 0.0 } else { next_vu_l };
+        self.vu_r = if next_vu_r < 0.003 { 0.0 } else { next_vu_r };
         self.peak_hold_l = if next_hl < 0.004 { 0.0 } else { next_hl };
         self.peak_hold_r = if next_hr < 0.004 { 0.0 } else { next_hr };
         self.smooth_corr = if next_corr.abs() < 0.005 { 0.0 } else { next_corr };
@@ -1010,6 +1234,8 @@ impl UiState {
         let need_fast = snap.active
             || self.meter_l > 0.0
             || self.meter_r > 0.0
+            || self.vu_l > 0.0
+            || self.vu_r > 0.0
             || self.peak_hold_l > 0.0
             || self.peak_hold_r > 0.0;
         unsafe { self.set_telemetry_rate(need_fast) };
@@ -1020,52 +1246,9 @@ impl UiState {
     }
 
     unsafe fn handle_hotkey(&mut self, id: i32) {
-        match id {
-            HOTKEY_TOGGLE_UI => {
-                self.user_hidden = !self.user_hidden;
-                unsafe { self.sync_with_owner(true) };
-            }
-            HOTKEY_TOGGLE_STEREO => {
-                if self.is_critical_update() {
-                    return;
-                }
-                self.cfg.enabled = !self.cfg.enabled;
-                self.master_dirty = true;
-                self.commit_config();
-                self.show_toast(if self.cfg.enabled {
-                    "Hotkey: Stereo ON"
-                } else {
-                    "Hotkey: Stereo OFF"
-                });
-            }
-            HOTKEY_TOGGLE_BOOST => {
-                if self.is_critical_update() {
-                    return;
-                }
-                if self.cfg.gain_db > 0 {
-                    self.cfg.boost_hotkey_db = self.cfg.gain_db;
-                    self.cfg.gain_db = 0;
-                    self.commit_config();
-                    self.show_toast("Hotkey: Boost OFF (0 dB)");
-                } else {
-                    let target = self.cfg.boost_hotkey_db.clamp(3, MAX_GAIN_DB);
-                    self.cfg.gain_db = target;
-                    self.commit_config();
-                    self.show_toast(format!("Hotkey: Boost ON (+{target} dB)"));
-                }
-            }
-            HOTKEY_CYCLE_PROFILE => {
-                if self.is_critical_update() {
-                    return;
-                }
-                let next = AudioProfile::detect(&self.cfg)
-                    .map(|p| p.next())
-                    .unwrap_or(AudioProfile::Vocal);
-                next.apply_to(&mut self.cfg);
-                self.commit_config();
-                self.show_toast(format!("Hotkey: Profile -> {}", next.label()));
-            }
-            _ => {}
+        if id == HOTKEY_TOGGLE_UI {
+            self.user_hidden = !self.user_hidden;
+            unsafe { self.sync_with_owner(true) };
         }
     }
 
@@ -1076,6 +1259,15 @@ impl UiState {
                 self.update_auto_expanded = false;
                 self.commit_config();
                 unsafe { self.sync_with_owner(true) };
+            }
+            HitZone::HeaderThemeCycle => {
+                let next = self.cfg.ui_theme.next();
+                unsafe { self.apply_theme(next) };
+            }
+            HitZone::ThemeBtn(idx) => {
+                if let Some(&theme) = UiTheme::ALL.get(idx) {
+                    unsafe { self.apply_theme(theme) };
+                }
             }
             HitZone::BtnMinimize => {
                 if self.is_critical_update() {
@@ -1134,6 +1326,23 @@ impl UiState {
                 self.cfg.hard_clip = !self.cfg.hard_clip;
                 self.commit_config();
                 unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::SoftLimBtn => {
+                if self.cfg.hard_clip {
+                    self.cfg.hard_clip = false;
+                    self.commit_config();
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::HardLimBtn => {
+                if !self.cfg.hard_clip {
+                    self.cfg.hard_clip = true;
+                    self.commit_config();
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::GainResetBtn => {
+                self.reset_slider(SliderKind::Gain);
             }
             HitZone::SwapLrToggle => {
                 self.cfg.swap_lr = !self.cfg.swap_lr;
@@ -1282,42 +1491,46 @@ impl UiState {
     }
 
     fn status_info(&self) -> (COLORREF, &'static str) {
+        let p = self.pal();
         if self.telemetry.hook_conflict {
-            (COL_ROSE, "CONFLICT")
+            (p.rose, "CONFLICT")
         } else if self.telemetry.waiting_media {
-            (COL_PURPLE, "WAITING")
+            (p.purple, "WAITING")
         } else if self.telemetry.hooks_active > 0
             && self.telemetry.hooks_active < self.telemetry.hooks_total
         {
-            (COL_GOLD, "PARTIAL")
+            (p.gold, "PARTIAL")
         } else if !self.cfg.enabled {
-            (COL_MUTED, "DISABLED")
+            (p.muted, "DISABLED")
         } else if !self.telemetry.active {
-            (COL_SKY, "STANDBY")
+            (p.sky, "STANDBY")
         } else if self.telemetry.true_stereo {
-            (COL_LIME, "TRUE STEREO")
+            (p.lime, "TRUE STEREO")
         } else {
-            (COL_GOLD, "DUAL-MONO")
+            (p.gold, "DUAL-MONO")
         }
     }
 
     unsafe fn paint_pill(&self, dc: HDC, w: i32, h: i32) {
+        let p = self.pal();
         let hovered = self.hover == HitZone::PillBody;
         let has_update = self.update_info.is_some() && !self.update_dismissed;
         let (base_dot, _) = self.status_info();
-        let dot_col = if has_update { COL_ROSE } else { base_dot };
+        let dot_col = if has_update { p.rose } else { base_dot };
 
         unsafe {
-            fill_rect(dc, 0, 0, w, h, if hovered { COL_HOVER } else { COL_SURFACE });
-            fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
-            fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
-            fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
+            fill_rect(dc, 0, 0, w, h, if hovered { p.hover } else { p.surface });
+            if self.cfg.ui_theme == UiTheme::FieldOled {
+                fill_rect(dc, 0, 0, w, self.s(2).max(2), p.sky);
+            } else if self.cfg.ui_theme == UiTheme::DacOled {
+                fill_rect(dc, 0, 0, w, self.s(1).max(1), rgb(0x30, 0x33, 0x40));
+            }
             let border = if hovered {
-                COL_SKY
+                p.sky
             } else if has_update {
-                COL_ROSE
+                p.rose
             } else {
-                COL_BORDER
+                p.border
             };
             stroke_rect(dc, 0, 0, w - 1, h - 1, border);
         }
@@ -1352,11 +1565,11 @@ impl UiState {
                 h,
                 self.fonts.bold,
                 if has_update {
-                    COL_ROSE
+                    p.rose
                 } else if self.cfg.enabled {
-                    COL_BRIGHT
+                    p.bright
                 } else {
-                    COL_MUTED
+                    p.muted
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -1368,8 +1581,8 @@ impl UiState {
         let y_l = h / 2 - mh - 1;
         let y_r = h / 2 + 1;
         unsafe {
-            self.paint_bar(dc, mx, y_l, mw, mh, self.meter_l, 0.0, COL_SKY);
-            self.paint_bar(dc, mx, y_r, mw, mh, self.meter_r, 0.0, COL_PURPLE);
+            self.paint_bar(dc, mx, y_l, mw, mh, self.meter_l, 0.0, p.lime);
+            self.paint_bar(dc, mx, y_r, mw, mh, self.meter_r, 0.0, p.sky);
             draw_text(
                 dc,
                 "▴",
@@ -1378,7 +1591,7 @@ impl UiState {
                 w - self.s(4),
                 h,
                 self.fonts.bold,
-                if hovered { COL_BRIGHT } else { COL_MUTED },
+                if hovered { p.bright } else { p.muted },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -1388,28 +1601,25 @@ impl UiState {
         let Some(ref info) = self.update_info else {
             return;
         };
+        let p = self.pal();
         let is_critical = info.importance == UpdateImportance::Critical;
-        let accent = if is_critical { COL_ROSE } else { COL_SKY };
+        let accent = if is_critical { p.rose } else { p.sky };
         let (_, downloading, staged, installed, failed, status_msg) = crate::update_status_snapshot();
 
         unsafe {
-            fill_rect(dc, 0, 0, w, h, COL_BG);
-            fill_rect(dc, 0, 0, w, self.s(40), COL_SURFACE);
+            fill_rect(dc, 0, 0, w, h, p.bg);
+            fill_rect(dc, 0, 0, w, self.s(40), p.hdr_bg);
             if is_critical {
-                fill_rect(dc, 0, 0, w, self.s(2).max(2), COL_ROSE);
-            } else {
-                fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
-                fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
-                fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
+                fill_rect(dc, 0, 0, w, self.s(2).max(2), p.rose);
             }
-            fill_rect(dc, 0, self.s(39), w, self.s(40), COL_BORDER);
+            fill_rect(dc, 0, self.s(39), w, self.s(40), p.border);
             stroke_rect(
                 dc,
                 0,
                 0,
                 w - 1,
                 h - 1,
-                if is_critical { COL_ROSE } else { COL_BORDER },
+                if is_critical { p.rose } else { p.border },
             );
 
             fill_circle(dc, self.s(14), self.s(17), self.s(7), accent);
@@ -1421,7 +1631,7 @@ impl UiState {
                 self.s(154),
                 self.s(40),
                 self.fonts.title,
-                COL_BRIGHT,
+                p.bright,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let badge_txt = if is_critical { "CRITICAL" } else { "RECOMMENDED" };
@@ -1431,8 +1641,8 @@ impl UiState {
                 self.s(11),
                 self.s(252),
                 self.s(30),
-                self.s(6),
-                COL_INSET,
+                self.s(p.btn_r),
+                p.inset,
                 accent,
             );
             draw_text(
@@ -1449,9 +1659,9 @@ impl UiState {
 
             if !is_critical {
                 let min_bg = if self.hover == HitZone::BtnMinimize {
-                    COL_HOVER
+                    p.hover
                 } else {
-                    COL_SURFACE
+                    p.hdr_bg
                 };
                 fill_round_rect(
                     dc,
@@ -1459,7 +1669,7 @@ impl UiState {
                     self.s(9),
                     self.s(282),
                     self.s(33),
-                    self.s(6),
+                    self.s(p.btn_r),
                     min_bg,
                     min_bg,
                 );
@@ -1471,14 +1681,14 @@ impl UiState {
                     self.s(282),
                     self.s(33),
                     self.fonts.bold,
-                    COL_BRIGHT,
+                    p.bright,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
             let hide_bg = if self.hover == HitZone::BtnHide {
-                COL_ROSE
+                p.rose
             } else {
-                COL_SURFACE
+                p.hdr_bg
             };
             fill_round_rect(
                 dc,
@@ -1486,7 +1696,7 @@ impl UiState {
                 self.s(9),
                 self.s(310),
                 self.s(33),
-                self.s(6),
+                self.s(p.btn_r),
                 hide_bg,
                 hide_bg,
             );
@@ -1498,7 +1708,7 @@ impl UiState {
                 self.s(310),
                 self.s(33),
                 self.fonts.title,
-                COL_BRIGHT,
+                p.bright,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -1512,8 +1722,8 @@ impl UiState {
                 self.s(181),
                 self.s(92),
                 self.s(21),
-                COL_SURFACE,
-                if is_critical { COL_ROSE } else { COL_PURPLE },
+                p.surface,
+                if is_critical { p.rose } else { p.sky },
             );
             draw_text(
                 dc,
@@ -1538,7 +1748,7 @@ impl UiState {
                 self.s(304),
                 self.s(120),
                 self.fonts.hero,
-                if is_critical { COL_ROSE } else { COL_BRIGHT },
+                if is_critical { p.rose } else { p.bright },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
@@ -1549,7 +1759,7 @@ impl UiState {
                 self.s(304),
                 self.s(136),
                 self.fonts.small,
-                COL_MUTED,
+                p.muted,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -1562,9 +1772,9 @@ impl UiState {
                 self.s(144),
                 self.s(298),
                 self.s(224),
-                self.s(10),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
             fill_round_rect(
                 dc,
@@ -1572,9 +1782,9 @@ impl UiState {
                 self.s(154),
                 self.s(140),
                 self.s(214),
-                self.s(8),
-                COL_INSET,
-                COL_BORDER,
+                self.s(p.btn_r),
+                p.inset,
+                p.border,
             );
             draw_text(
                 dc,
@@ -1584,7 +1794,7 @@ impl UiState {
                 self.s(140),
                 self.s(175),
                 self.fonts.mono_tiny,
-                COL_MUTED,
+                p.muted,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
@@ -1595,7 +1805,7 @@ impl UiState {
                 self.s(140),
                 self.s(209),
                 self.fonts.ver,
-                COL_TEXT,
+                p.text,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
@@ -1610,15 +1820,15 @@ impl UiState {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
-            let latest_col = if is_critical { COL_ROSE } else { COL_LIME };
+            let latest_col = if is_critical { p.rose } else { p.lime };
             fill_round_rect(
                 dc,
                 self.s(180),
                 self.s(154),
                 self.s(286),
                 self.s(214),
-                self.s(8),
-                COL_INSET,
+                self.s(p.btn_r),
+                p.inset,
                 latest_col,
             );
             draw_text(
@@ -1654,9 +1864,9 @@ impl UiState {
                     self.s(232),
                     self.s(298),
                     self.s(284),
-                    self.s(8),
-                    COL_INSET,
-                    if is_critical { COL_ROSE } else { COL_PURPLE },
+                    self.s(p.card_r),
+                    p.inset,
+                    if is_critical { p.rose } else { p.sky },
                 );
                 fill_rect(
                     dc,
@@ -1689,7 +1899,7 @@ impl UiState {
                     self.s(290),
                     self.s(280),
                     self.fonts.small,
-                    COL_BRIGHT,
+                    p.bright,
                     DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             } else {
@@ -1699,9 +1909,9 @@ impl UiState {
                     self.s(240),
                     self.s(298),
                     self.s(276),
-                    self.s(8),
-                    COL_INSET,
-                    if is_critical { COL_ROSE } else { COL_BORDER },
+                    self.s(p.card_r),
+                    p.inset,
+                    if is_critical { p.rose } else { p.border },
                 );
                 draw_text(
                     dc,
@@ -1715,7 +1925,7 @@ impl UiState {
                     self.s(292),
                     self.s(276),
                     self.fonts.small,
-                    if is_critical { COL_BRIGHT } else { COL_MUTED },
+                    if is_critical { p.bright } else { p.muted },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -1724,17 +1934,17 @@ impl UiState {
         // Primary CTA: 1-Click Download & Install (y = 294..336)
         let inst_hov = self.hover == HitZone::UpdateInstallBtn;
         let inst_bg = if downloading {
-            COL_GOLD
+            p.gold
         } else if installed {
-            COL_LIME
+            p.lime
         } else if staged {
-            if inst_hov { COL_SKY } else { COL_LIME }
+            if inst_hov { p.sky } else { p.lime }
         } else if is_critical || failed {
-            if inst_hov { COL_PURPLE } else { COL_ROSE }
+            if inst_hov { p.purple } else { p.rose }
         } else if inst_hov {
-            COL_PURPLE
+            p.purple
         } else {
-            COL_SKY
+            p.sky
         };
         let inst_lbl = if downloading {
             "Downloading & Installing...".to_string()
@@ -1754,7 +1964,7 @@ impl UiState {
                 self.s(294),
                 self.s(298),
                 self.s(336),
-                self.s(8),
+                self.s(p.card_r),
                 inst_bg,
                 inst_bg,
             );
@@ -1766,7 +1976,7 @@ impl UiState {
                 self.s(298),
                 self.s(336),
                 self.fonts.bold,
-                COL_BG,
+                p.on_accent,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -1781,9 +1991,9 @@ impl UiState {
                     self.s(344),
                     self.s(298),
                     self.s(378),
-                    self.s(8),
-                    if open_hov { COL_HOVER } else { COL_SURFACE },
-                    if open_hov { COL_SKY } else { COL_BORDER },
+                    self.s(p.card_r),
+                    if open_hov { p.hover } else { p.surface },
+                    if open_hov { p.sky } else { p.border },
                 );
                 draw_text(
                     dc,
@@ -1793,7 +2003,7 @@ impl UiState {
                     self.s(298),
                     self.s(378),
                     self.fonts.bold,
-                    COL_BRIGHT,
+                    p.bright,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             } else {
@@ -1803,9 +2013,9 @@ impl UiState {
                     self.s(344),
                     self.s(156),
                     self.s(378),
-                    self.s(8),
-                    if open_hov { COL_HOVER } else { COL_SURFACE },
-                    if open_hov { COL_SKY } else { COL_BORDER },
+                    self.s(p.card_r),
+                    if open_hov { p.hover } else { p.surface },
+                    if open_hov { p.sky } else { p.border },
                 );
                 draw_text(
                     dc,
@@ -1815,7 +2025,7 @@ impl UiState {
                     self.s(156),
                     self.s(378),
                     self.fonts.bold,
-                    COL_TEXT,
+                    p.text,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
 
@@ -1826,9 +2036,9 @@ impl UiState {
                     self.s(344),
                     self.s(298),
                     self.s(378),
-                    self.s(8),
-                    if dis_hov { COL_HOVER } else { COL_SURFACE },
-                    if dis_hov { COL_SKY } else { COL_BORDER },
+                    self.s(p.card_r),
+                    if dis_hov { p.hover } else { p.surface },
+                    if dis_hov { p.sky } else { p.border },
                 );
                 draw_text(
                     dc,
@@ -1838,7 +2048,7 @@ impl UiState {
                     self.s(298),
                     self.s(378),
                     self.fonts.bold,
-                    COL_BRIGHT,
+                    p.bright,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -1860,15 +2070,15 @@ impl UiState {
                 self.s(426),
                 self.fonts.small,
                 if installed || staged {
-                    COL_LIME
+                    p.lime
                 } else if failed {
-                    COL_ROSE
+                    p.rose
                 } else if downloading {
-                    COL_SKY
+                    p.sky
                 } else if is_critical {
-                    COL_GOLD
+                    p.gold
                 } else {
-                    COL_MUTED
+                    p.muted
                 },
                 DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
             );
@@ -1878,14 +2088,34 @@ impl UiState {
     }
 
     unsafe fn paint_panel(&self, dc: HDC, w: i32, h: i32) {
+        let p = self.pal();
+        let theme = self.cfg.ui_theme;
         unsafe {
-            fill_rect(dc, 0, 0, w, h, COL_BG);
-            fill_rect(dc, 0, 0, w, self.s(40), COL_SURFACE);
-            fill_rect(dc, 0, 0, w / 3, self.s(2).max(2), COL_SKY);
-            fill_rect(dc, w / 3, 0, (w * 2) / 3, self.s(2).max(2), COL_PURPLE);
-            fill_rect(dc, (w * 2) / 3, 0, w, self.s(2).max(2), COL_ROSE);
-            fill_rect(dc, 0, self.s(39), w, self.s(40), COL_BORDER);
-            stroke_rect(dc, 0, 0, w - 1, h - 1, COL_BORDER);
+            fill_rect(dc, 0, 0, w, h, p.bg);
+            // Subtle brushed-metal horizontal striations for 19" Analog VU Rack themes (04 & 04+Rotary)
+            if theme.uses_analog_vu() {
+                let mut y = 0;
+                let step = self.s(4).max(3);
+                let line_col = rgb(0x1E, 0x21, 0x27);
+                while y < h {
+                    fill_rect(dc, 0, y, w, y + 1, line_col);
+                    y += step;
+                }
+            }
+            fill_rect(dc, 0, 0, w, self.s(40), p.hdr_bg);
+            if theme == UiTheme::FieldOled {
+                fill_rect(dc, 0, 0, w, self.s(2).max(2), p.sky);
+            } else if theme == UiTheme::DacOled {
+                fill_rect(dc, 0, 0, w, self.s(1).max(1), rgb(0x32, 0x36, 0x42));
+            }
+            fill_rect(dc, 0, self.s(39), w, self.s(40), p.border);
+            stroke_rect(dc, 0, 0, w - 1, h - 1, p.border);
+            if theme.uses_analog_vu() {
+                self.paint_rack_screw(dc, 7, 7);
+                self.paint_rack_screw(dc, PANEL_W - 7, 7);
+                self.paint_rack_screw(dc, 7, PANEL_H - 7);
+                self.paint_rack_screw(dc, PANEL_W - 7, PANEL_H - 7);
+            }
         }
 
         let (dot_col, badge_txt) = self.status_info();
@@ -1893,63 +2123,100 @@ impl UiState {
         // Header (y = 0..40)
         unsafe {
             fill_circle(dc, self.s(14), self.s(17), self.s(7), dot_col);
+            let title_str = match theme {
+                UiTheme::Mana => "Phoenix Stereo",
+                UiTheme::FieldOled => "PHX · FIELD",
+                UiTheme::AnalogVu => "PHOENIX RACK",
+                UiTheme::DacOled => "PHOENIX DAC",
+                UiTheme::AnalogRotary => "PHOENIX RACK",
+            };
             draw_text(
                 dc,
-                "Phoenix Stereo",
-                self.s(28),
+                title_str,
+                self.s(26),
                 self.s(2),
-                self.s(154),
+                self.s(136),
                 self.s(40),
-                self.fonts.title,
-                COL_BRIGHT,
+                if theme == UiTheme::Mana {
+                    self.fonts.title
+                } else {
+                    self.fonts.mono_bold
+                },
+                p.bright,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let (pill_col, pill_bg, pill_txt) = if let Some(ref info) = self.update_info {
                 let hov_pill = self.hover == HitZone::UpdateHeaderPill;
                 (
-                    if hov_pill { COL_BG } else { COL_ROSE },
-                    if hov_pill { COL_ROSE } else { COL_INSET },
+                    if hov_pill { p.on_accent } else { p.rose },
+                    if hov_pill { p.rose } else { p.inset },
                     format!("↑ {}", info.latest_version),
                 )
             } else {
-                (dot_col, COL_INSET, badge_txt.to_string())
+                (dot_col, p.inset, badge_txt.to_string())
             };
             let pill_border = if self.update_info.is_some() {
-                COL_ROSE
+                p.rose
             } else {
                 dot_col
             };
             fill_round_rect(
                 dc,
-                self.s(156),
+                self.s(138),
                 self.s(11),
-                self.s(248),
+                self.s(224),
                 self.s(30),
-                self.s(6),
+                self.s(p.btn_r),
                 pill_bg,
                 pill_border,
             );
             draw_text(
                 dc,
                 &pill_txt,
-                self.s(156),
+                self.s(138),
                 self.s(11),
-                self.s(248),
+                self.s(224),
                 self.s(30),
-                self.fonts.tiny,
+                self.fonts.mono_tiny,
                 pill_col,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
+            // Header quick theme-cycle button (x = 230..254)
+            let th_hov = self.hover == HitZone::HeaderThemeCycle;
+            let th_bg = if th_hov { p.hover } else { p.inset };
+            let th_bdr = if th_hov { p.sky } else { p.border };
+            fill_round_rect(
+                dc,
+                self.s(230),
+                self.s(9),
+                self.s(254),
+                self.s(33),
+                self.s(p.btn_r),
+                th_bg,
+                th_bdr,
+            );
+            draw_text(
+                dc,
+                "◐",
+                self.s(230),
+                self.s(8),
+                self.s(254),
+                self.s(33),
+                self.fonts.bold,
+                if th_hov { p.sky } else { p.muted },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
             let min_bg = if self.hover == HitZone::BtnMinimize {
-                COL_HOVER
+                p.hover
             } else {
-                COL_SURFACE
+                p.hdr_bg
             };
             let hide_bg = if self.hover == HitZone::BtnHide {
-                COL_ROSE
+                p.rose
             } else {
-                COL_SURFACE
+                p.hdr_bg
             };
             fill_round_rect(
                 dc,
@@ -1957,9 +2224,9 @@ impl UiState {
                 self.s(9),
                 self.s(282),
                 self.s(33),
-                self.s(6),
+                self.s(p.btn_r),
                 min_bg,
-                min_bg,
+                if p.keycap_lip { p.border } else { min_bg },
             );
             draw_text(
                 dc,
@@ -1969,7 +2236,7 @@ impl UiState {
                 self.s(282),
                 self.s(33),
                 self.fonts.bold,
-                COL_BRIGHT,
+                p.bright,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             fill_round_rect(
@@ -1978,9 +2245,9 @@ impl UiState {
                 self.s(9),
                 self.s(310),
                 self.s(33),
-                self.s(6),
+                self.s(p.btn_r),
                 hide_bg,
-                hide_bg,
+                if p.keycap_lip { p.border } else { hide_bg },
             );
             draw_text(
                 dc,
@@ -1990,24 +2257,202 @@ impl UiState {
                 self.s(310),
                 self.s(33),
                 self.fonts.title,
-                COL_BRIGHT,
+                p.bright,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 
-        // --- Live Signal Card (y = 46..132) ---
+        // --- Live Signal Stage (y = 46..132, customized per theme) ---
+        unsafe { self.paint_signal_stage(dc) };
+
+        // --- 4-Tab Bar (y = 138..164): Main | DSP | Codec | Theme ---
+        let tabs = [
+            (Tab::Main, "Main", 12, 83),
+            (Tab::Dsp, "DSP", 87, 158),
+            (Tab::Codec, "Codec", 162, 233),
+            (Tab::Theme, "Theme", 237, 308),
+        ];
+        for (t, lbl, l, r) in tabs {
+            let active = self.tab == t;
+            let hov = self.hover == HitZone::TabBtn(t);
+            let bg = if active {
+                p.sky
+            } else if hov {
+                p.hover
+            } else {
+                p.surface
+            };
+            let bdr = if active { p.sky } else { p.border };
+            unsafe {
+                self.paint_btn_box(dc, l, 138, r, 164, bg, bdr, active);
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(l),
+                    self.s(138),
+                    self.s(r),
+                    self.s(164),
+                    self.fonts.bold,
+                    if active { p.on_accent } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        match self.tab {
+            Tab::Main => unsafe { self.paint_tab_main(dc) },
+            Tab::Dsp => unsafe { self.paint_tab_dsp(dc) },
+            Tab::Codec => unsafe { self.paint_tab_codec(dc) },
+            Tab::Theme => unsafe { self.paint_tab_theme(dc) },
+        }
+
+        unsafe { self.paint_footer(dc) };
+    }
+
+    unsafe fn paint_btn_box(
+        &self,
+        dc: HDC,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        fill: COLORREF,
+        border: COLORREF,
+        active: bool,
+    ) {
+        let p = self.pal();
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(l),
+                self.s(t),
+                self.s(r),
+                self.s(b),
+                self.s(p.btn_r),
+                fill,
+                border,
+            );
+            // Tactile mechanical keycap bottom lip on Design 02 (Field OLED)
+            if p.keycap_lip && !active {
+                fill_rect(
+                    dc,
+                    self.s(l) + 1,
+                    self.s(b) - self.s(2).max(2),
+                    self.s(r) - 1,
+                    self.s(b) - 1,
+                    rgb(0x11, 0x11, 0x13),
+                );
+            }
+        }
+    }
+
+    unsafe fn paint_rack_screw(&self, dc: HDC, cx_log: i32, cy_log: i32) {
+        let cx = self.s(cx_log);
+        let cy = self.s(cy_log);
+        let r = self.s(3).max(3);
+        unsafe {
+            fill_circle_stroke(dc, cx - r, cy - r, r * 2, rgb(0x3B, 0x41, 0x4C), rgb(0x10, 0x12, 0x16));
+            draw_line(dc, cx - r + 1, cy + 1, cx + r - 1, cy - 1, 1, rgb(0x14, 0x17, 0x1C));
+        }
+    }
+
+    unsafe fn paint_wasapi_row(&self, dc: HDC, bg_idle: COLORREF) {
+        let p = self.pal();
+        let w_info = self.telemetry.wasapi;
+        let warn = w_info.needs_warning();
+        let strip_hov = self.hover == HitZone::WasapiStrip;
+        let strip_bg = if warn {
+            if strip_hov { p.hover } else { p.inset }
+        } else if strip_hov {
+            p.hover
+        } else {
+            bg_idle
+        };
+        let strip_bdr = if warn { p.gold } else { bg_idle };
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(18),
+                self.s(110),
+                self.s(276),
+                self.s(128),
+                self.s(p.btn_r),
+                strip_bg,
+                strip_bdr,
+            );
+            let strip_txt = if let Some(toast) = self.active_toast() {
+                if self.cfg.ui_theme.uses_analog_vu() || self.cfg.ui_theme == UiTheme::DacOled {
+                    toast.to_string()
+                } else if warn {
+                    format!("! Win Mic: {} (fix)", w_info.summary())
+                } else if w_info.probed {
+                    format!("✓ Win Mic: {}", w_info.summary())
+                } else {
+                    "Checking Windows capture format...".to_string()
+                }
+            } else if warn {
+                format!("! Win Mic: {} (fix)", w_info.summary())
+            } else if w_info.probed {
+                format!("✓ Win Mic: {}", w_info.summary())
+            } else {
+                "Checking Windows capture format...".to_string()
+            };
+            let is_toast_here = self.active_toast().is_some()
+                && (self.cfg.ui_theme.uses_analog_vu() || self.cfg.ui_theme == UiTheme::DacOled);
+            draw_text(
+                dc,
+                &strip_txt,
+                self.s(23),
+                self.s(110),
+                self.s(273),
+                self.s(128),
+                self.fonts.tiny,
+                if is_toast_here {
+                    p.sky
+                } else if warn {
+                    p.gold
+                } else if w_info.is_stereo_48k() {
+                    p.lime
+                } else {
+                    p.muted
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let rec_hov = self.hover == HitZone::WasapiRecheck;
+            fill_round_rect(
+                dc,
+                self.s(279),
+                self.s(110),
+                self.s(302),
+                self.s(128),
+                self.s(p.btn_r),
+                if rec_hov { p.hover } else { p.inset },
+                if rec_hov { p.sky } else { p.border },
+            );
+            draw_text(
+                dc,
+                "↻",
+                self.s(279),
+                self.s(110),
+                self.s(302),
+                self.s(128),
+                self.fonts.bold,
+                if rec_hov { p.bright } else { p.muted },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
+    unsafe fn paint_signal_stage(&self, dc: HDC) {
+        let p = self.pal();
+        let theme = self.cfg.ui_theme;
+
         let (codec_line, codec_col) = if let Some(toast) = self.active_toast() {
-            (toast.to_string(), COL_SKY)
+            (toast.to_string(), p.sky)
         } else if self.telemetry.hook_conflict {
-            (
-                "Leetcord already hooked audio (close one)".to_string(),
-                COL_ROSE,
-            )
+            ("Leetcord already hooked audio (close one)".to_string(), p.rose)
         } else if self.telemetry.waiting_media {
-            (
-                "Waiting for Discord voice engine to load...".to_string(),
-                COL_MUTED,
-            )
+            ("Waiting for Discord voice engine...".to_string(), p.muted)
         } else if self.telemetry.active {
             let toc_st = (self.telemetry.toc & 0x04) != 0;
             let mode = if self.cfg.force_celt { "CELT" } else { "AUTO" };
@@ -2030,7 +2475,7 @@ impl UiState {
                     "{kbps} kbps · 48k · {ch}ch{} · {mode} {bw}{guard_tag}",
                     if toc_st { " ST" } else { " MO" },
                 ),
-                COL_BRIGHT,
+                p.bright,
             )
         } else if self.telemetry.hooks_active > 0 {
             (
@@ -2038,643 +2483,1761 @@ impl UiState {
                     "{}/{} hooks armed · Join a voice channel",
                     self.telemetry.hooks_active, self.telemetry.hooks_total
                 ),
-                COL_MUTED,
+                p.muted,
             )
         } else {
-            (
-                "Join a voice channel for live stereo meters".to_string(),
-                COL_MUTED,
-            )
+            ("Join a voice channel for live stereo meters".to_string(), p.muted)
         };
 
-        unsafe {
-            fill_round_rect(
-                dc,
-                self.s(12),
-                self.s(46),
-                self.s(308),
-                self.s(132),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
-            );
-            draw_text(
-                dc,
-                &codec_line,
-                self.s(20),
-                self.s(50),
-                self.s(300),
-                self.s(66),
-                self.fonts.small,
-                codec_col,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            // L & R peak meters
-            draw_text(
-                dc,
-                "L",
-                self.s(20),
-                self.s(66),
-                self.s(32),
-                self.s(79),
-                self.fonts.mono_tiny,
-                COL_SKY,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            self.paint_bar(
-                dc,
-                self.s(34),
-                self.s(69),
-                self.s(264),
-                self.s(6),
-                self.meter_l,
-                self.peak_hold_l,
-                COL_SKY,
-            );
-            draw_text(
-                dc,
-                "R",
-                self.s(20),
-                self.s(79),
-                self.s(32),
-                self.s(92),
-                self.fonts.mono_tiny,
-                COL_PURPLE,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            self.paint_bar(
-                dc,
-                self.s(34),
-                self.s(82),
-                self.s(264),
-                self.s(6),
-                self.meter_r,
-                self.peak_hold_r,
-                COL_PURPLE,
-            );
+        let big_kbps = if self.telemetry.active && self.telemetry.bitrate_kbps > 0 {
+            format!("{}", self.telemetry.bitrate_kbps)
+        } else if self.cfg.bitrate_kbps == 0 {
+            format!("{}", self.telemetry.discord_bitrate_kbps)
+        } else {
+            format!("{}", self.cfg.bitrate_kbps)
+        };
+        let phase_txt = if self.telemetry.gate_closed {
+            "GATE".to_string()
+        } else if self.telemetry.clipping {
+            if self.cfg.hard_clip { "CLIP" } else { "LIMIT" }.to_string()
+        } else if self.telemetry.active {
+            format!("{:+.2}", self.smooth_corr)
+        } else {
+            "0.00".to_string()
+        };
 
-            // Stereo Phase Correlation Bar (-1 .. 0 .. +1) at y = 93..107
-            draw_text(
-                dc,
-                "Ø",
-                self.s(20),
-                self.s(93),
-                self.s(32),
-                self.s(107),
-                self.fonts.mono_tiny,
-                COL_MUTED,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let cl = self.s(34);
-            let cw = self.s(210);
-            let cy = self.s(97);
-            let ch = self.s(5).max(4);
-            fill_round_rect(dc, cl, cy, cl + cw, cy + ch, ch, COL_INSET, COL_INSET);
-            // Center tick (0 = ideal wide stereo)
-            let cx = cl + cw / 2;
-            fill_rect(dc, cx, cy - 1, cx + self.s(1).max(1), cy + ch + 1, COL_BORDER);
-            if self.telemetry.active {
-                let norm = ((self.smooth_corr + 1.0) * 0.5).clamp(0.0, 1.0);
-                let mx = cl + ((cw as f32) * norm) as i32;
-                let corr_col = if self.smooth_corr < -0.35 {
-                    COL_ROSE
-                } else if self.smooth_corr > 0.96 {
-                    COL_GOLD
-                } else {
-                    COL_LIME
-                };
-                let (fl, fr) = if mx >= cx { (cx, mx) } else { (mx, cx) };
-                if fr - fl >= 2 {
-                    fill_round_rect(dc, fl, cy, fr, cy + ch, ch, corr_col, corr_col);
-                }
-                fill_rect(
+        match theme {
+            // 02 · Teenage Engineering Field OLED (recessed black OLED + 24-seg LED ladder)
+            UiTheme::FieldOled => unsafe {
+                let oled_bg = rgb(0x09, 0x09, 0x0B);
+                fill_round_rect(
                     dc,
-                    mx - self.s(1).max(1),
-                    cy - 1,
-                    mx + self.s(2).max(2),
-                    cy + ch + 1,
-                    COL_BRIGHT,
+                    self.s(12),
+                    self.s(46),
+                    self.s(308),
+                    self.s(132),
+                    self.s(4),
+                    oled_bg,
+                    rgb(0x32, 0x32, 0x38),
                 );
-            }
-            let corr_txt = if self.telemetry.gate_closed {
-                "GATE".to_string()
-            } else if self.telemetry.clipping {
-                if self.cfg.hard_clip {
-                    "CLIP".to_string()
+                if let Some(toast) = self.active_toast() {
+                    draw_text(
+                        dc,
+                        toast,
+                        self.s(20),
+                        self.s(50),
+                        self.s(300),
+                        self.s(70),
+                        self.fonts.mono_bold,
+                        p.sky,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
                 } else {
-                    "LIMIT".to_string()
+                    draw_text(
+                        dc,
+                        &format!("{big_kbps}k"),
+                        self.s(20),
+                        self.s(48),
+                        self.s(110),
+                        self.s(71),
+                        self.fonts.ver,
+                        p.bright,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let (st_col, st_lbl) = self.status_info();
+                    draw_text(
+                        dc,
+                        st_lbl,
+                        self.s(116),
+                        self.s(50),
+                        self.s(222),
+                        self.s(68),
+                        self.fonts.mono_tiny,
+                        st_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    draw_text(
+                        dc,
+                        &format!("Φ {phase_txt}"),
+                        self.s(224),
+                        self.s(50),
+                        self.s(300),
+                        self.s(68),
+                        self.fonts.mono_tiny,
+                        p.gold,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
                 }
-            } else if self.telemetry.active {
-                format!("{:+.2}", self.smooth_corr)
-            } else {
-                "0.00".to_string()
-            };
-            let corr_txt_col = if self.telemetry.gate_closed {
-                COL_PURPLE
-            } else if self.telemetry.clipping {
-                COL_ROSE
-            } else if self.telemetry.active && self.smooth_corr > 0.96 {
-                COL_GOLD
-            } else {
-                COL_MUTED
-            };
-            draw_text(
-                dc,
-                &corr_txt,
-                self.s(248),
-                self.s(92),
-                self.s(300),
-                self.s(107),
-                self.fonts.mono_tiny,
-                corr_txt_col,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            // WASAPI Windows Mic Check Strip (y = 110..129)
-            let w_info = self.telemetry.wasapi;
-            let warn = w_info.needs_warning();
-            let strip_hov = self.hover == HitZone::WasapiStrip;
-            let strip_bg = if warn {
-                if strip_hov { COL_HOVER } else { COL_INSET }
-            } else if strip_hov {
-                COL_HOVER
-            } else {
-                COL_SURFACE
-            };
-            let strip_bdr = if warn { COL_GOLD } else { COL_SURFACE };
-            fill_round_rect(
-                dc,
-                self.s(18),
-                self.s(110),
-                self.s(276),
-                self.s(128),
-                self.s(5),
-                strip_bg,
-                strip_bdr,
-            );
-            let strip_txt = if warn {
-                format!("! Win Mic: {} (click to fix)", w_info.summary())
-            } else if w_info.probed {
-                format!("✓ Win Mic: {}", w_info.summary())
-            } else {
-                "Checking Windows capture format...".to_string()
-            };
-            draw_text(
-                dc,
-                &strip_txt,
-                self.s(23),
-                self.s(110),
-                self.s(273),
-                self.s(128),
-                self.fonts.tiny,
-                if warn {
-                    COL_GOLD
-                } else if w_info.is_stereo_48k() {
-                    COL_LIME
-                } else {
-                    COL_MUTED
-                },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let rec_hov = self.hover == HitZone::WasapiRecheck;
-            fill_round_rect(
-                dc,
-                self.s(279),
-                self.s(110),
-                self.s(302),
-                self.s(128),
-                self.s(5),
-                if rec_hov { COL_HOVER } else { COL_INSET },
-                if rec_hov { COL_SKY } else { COL_BORDER },
-            );
-            draw_text(
-                dc,
-                "↻",
-                self.s(279),
-                self.s(110),
-                self.s(302),
-                self.s(128),
-                self.fonts.bold,
-                if rec_hov { COL_BRIGHT } else { COL_MUTED },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
-
-        // --- 3-Tab Bar (y = 138..164) ---
-        let tabs = [
-            (Tab::Main, "Main", 12, 108),
-            (Tab::Dsp, "DSP", 112, 208),
-            (Tab::Codec, "Codec", 212, 308),
-        ];
-        for (t, lbl, l, r) in tabs {
-            let active = self.tab == t;
-            let hov = self.hover == HitZone::TabBtn(t);
-            let bg = if active {
-                COL_SKY
-            } else if hov {
-                COL_HOVER
-            } else {
-                COL_SURFACE
-            };
-            let bdr = if active { COL_SKY } else { COL_BORDER };
-            unsafe {
-                fill_round_rect(dc, self.s(l), self.s(138), self.s(r), self.s(164), self.s(6), bg, bdr);
+                // 24-segment LED ladder bars for L & R
                 draw_text(
                     dc,
-                    lbl,
-                    self.s(l),
-                    self.s(138),
-                    self.s(r),
-                    self.s(164),
-                    self.fonts.bold,
-                    if active { COL_BG } else { COL_TEXT },
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    "L",
+                    self.s(20),
+                    self.s(73),
+                    self.s(32),
+                    self.s(86),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-            }
-        }
+                self.paint_segmented_bar(dc, 34, 76, 264, 7, self.meter_l, self.peak_hold_l);
+                draw_text(
+                    dc,
+                    "R",
+                    self.s(20),
+                    self.s(87),
+                    self.s(32),
+                    self.s(100),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_segmented_bar(dc, 34, 90, 264, 7, self.meter_r, self.peak_hold_r);
+                fill_rect(dc, self.s(20), self.s(104), self.s(300), self.s(105), rgb(0x22, 0x22, 0x28));
+                self.paint_wasapi_row(dc, oled_bg);
+            },
 
-        match self.tab {
-            Tab::Main => unsafe { self.paint_tab_main(dc) },
-            Tab::Dsp => unsafe { self.paint_tab_dsp(dc) },
-            Tab::Codec => unsafe { self.paint_tab_codec(dc) },
-        }
+            // 04 & 04+Rotary · Twin Warm-Amber Backlit Analog Needle VU Meters
+            UiTheme::AnalogVu | UiTheme::AnalogRotary => unsafe {
+                self.paint_analog_vu(dc, 12, 46, 156, 106, self.vu_l, self.meter_l, "L");
+                self.paint_analog_vu(dc, 164, 46, 308, 106, self.vu_r, self.meter_r, "R");
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(108),
+                    self.s(308),
+                    self.s(131),
+                    self.s(4),
+                    p.inset,
+                    p.border,
+                );
+                self.paint_wasapi_row(dc, p.inset);
+            },
 
-        unsafe { self.paint_footer(dc) };
+            // 18 · Hi-Fi Desktop DAC / OLED Monolith
+            UiTheme::DacOled => unsafe {
+                let oled_bg = rgb(0x05, 0x06, 0x08);
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(46),
+                    self.s(308),
+                    self.s(132),
+                    self.s(9),
+                    oled_bg,
+                    rgb(0x2C, 0x30, 0x3A),
+                );
+                draw_text(
+                    dc,
+                    &big_kbps,
+                    self.s(22),
+                    self.s(48),
+                    self.s(94),
+                    self.s(76),
+                    self.fonts.ver,
+                    p.gold,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    "kbps",
+                    self.s(84),
+                    self.s(57),
+                    self.s(132),
+                    self.s(74),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let (st_col, st_lbl) = self.status_info();
+                draw_text(
+                    dc,
+                    st_lbl,
+                    self.s(146),
+                    self.s(49),
+                    self.s(298),
+                    self.s(62),
+                    self.fonts.mono_tiny,
+                    st_col,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    &format!("48kHz · Φ {phase_txt}"),
+                    self.s(146),
+                    self.s(62),
+                    self.s(298),
+                    self.s(75),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    "L",
+                    self.s(22),
+                    self.s(78),
+                    self.s(32),
+                    self.s(89),
+                    self.fonts.mono_tiny,
+                    p.subtle,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_bar(
+                    dc,
+                    self.s(36),
+                    self.s(81),
+                    self.s(262),
+                    self.s(5),
+                    self.meter_l,
+                    self.peak_hold_l,
+                    p.sky,
+                );
+                draw_text(
+                    dc,
+                    "R",
+                    self.s(22),
+                    self.s(90),
+                    self.s(32),
+                    self.s(102),
+                    self.fonts.mono_tiny,
+                    p.subtle,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_bar(
+                    dc,
+                    self.s(36),
+                    self.s(93),
+                    self.s(262),
+                    self.s(5),
+                    self.meter_r,
+                    self.peak_hold_r,
+                    p.sky,
+                );
+                self.paint_wasapi_row(dc, oled_bg);
+            },
+
+            // 01 · Discord Mana Native (Default)
+            UiTheme::Mana => unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(46),
+                    self.s(308),
+                    self.s(132),
+                    self.s(p.card_r),
+                    p.surface,
+                    p.border,
+                );
+                draw_text(
+                    dc,
+                    &codec_line,
+                    self.s(20),
+                    self.s(50),
+                    self.s(300),
+                    self.s(66),
+                    self.fonts.small,
+                    codec_col,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    "L",
+                    self.s(20),
+                    self.s(66),
+                    self.s(32),
+                    self.s(79),
+                    self.fonts.mono_tiny,
+                    p.lime,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_bar(
+                    dc,
+                    self.s(34),
+                    self.s(69),
+                    self.s(264),
+                    self.s(6),
+                    self.meter_l,
+                    self.peak_hold_l,
+                    p.lime,
+                );
+                draw_text(
+                    dc,
+                    "R",
+                    self.s(20),
+                    self.s(79),
+                    self.s(32),
+                    self.s(92),
+                    self.fonts.mono_tiny,
+                    p.lime,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_bar(
+                    dc,
+                    self.s(34),
+                    self.s(82),
+                    self.s(264),
+                    self.s(6),
+                    self.meter_r,
+                    self.peak_hold_r,
+                    p.lime,
+                );
+
+                // Stereo Phase Correlation Bar (-1 .. 0 .. +1) at y = 93..107
+                draw_text(
+                    dc,
+                    "Ø",
+                    self.s(20),
+                    self.s(93),
+                    self.s(32),
+                    self.s(107),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let cl = self.s(34);
+                let cw = self.s(210);
+                let cy = self.s(97);
+                let ch = self.s(5).max(4);
+                fill_round_rect(dc, cl, cy, cl + cw, cy + ch, ch, p.inset, p.inset);
+                let cx = cl + cw / 2;
+                fill_rect(dc, cx, cy - 1, cx + self.s(1).max(1), cy + ch + 1, p.border);
+                if self.telemetry.active {
+                    let norm = ((self.smooth_corr + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let mx = cl + ((cw as f32) * norm) as i32;
+                    let corr_col = if self.smooth_corr < -0.35 {
+                        p.rose
+                    } else if self.smooth_corr > 0.96 {
+                        p.gold
+                    } else {
+                        p.lime
+                    };
+                    let (fl, fr) = if mx >= cx { (cx, mx) } else { (mx, cx) };
+                    if fr - fl >= 2 {
+                        fill_round_rect(dc, fl, cy, fr, cy + ch, ch, corr_col, corr_col);
+                    }
+                    fill_rect(
+                        dc,
+                        mx - self.s(1).max(1),
+                        cy - 1,
+                        mx + self.s(2).max(2),
+                        cy + ch + 1,
+                        p.bright,
+                    );
+                }
+                let corr_txt_col = if self.telemetry.gate_closed {
+                    p.sky
+                } else if self.telemetry.clipping {
+                    p.rose
+                } else if self.telemetry.active && self.smooth_corr > 0.96 {
+                    p.gold
+                } else {
+                    p.muted
+                };
+                draw_text(
+                    dc,
+                    &phase_txt,
+                    self.s(248),
+                    self.s(92),
+                    self.s(300),
+                    self.s(107),
+                    self.fonts.mono_tiny,
+                    corr_txt_col,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_wasapi_row(dc, p.surface);
+            },
+        }
     }
 
-    unsafe fn paint_tab_main(&self, dc: HDC) {
-        // --- Master Stereo Card (y = 170..208) ---
-        unsafe {
-            let m_bg = if self.hover == HitZone::MasterToggle {
-                COL_HOVER
-            } else {
-                COL_SURFACE
-            };
-            let m_bdr = if self.cfg.enabled { COL_SKY } else { COL_BORDER };
-            fill_round_rect(
-                dc,
-                self.s(12),
-                self.s(170),
-                self.s(308),
-                self.s(208),
-                self.s(8),
-                m_bg,
-                m_bdr,
-            );
-            draw_text(
-                dc,
-                "Stereo Microphone",
-                self.s(22),
-                self.s(173),
-                self.s(244),
-                self.s(190),
-                self.fonts.bold,
-                COL_BRIGHT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let sub_line = if self.master_dirty {
-                "Rejoin voice channel to apply".to_string()
-            } else if self.cfg.bitrate_kbps == 0 {
-                format!(
-                    "2ch Auto ({}k) {} pipeline",
-                    self.telemetry.discord_bitrate_kbps,
-                    if self.cfg.cbr { "CBR" } else { "CVBR" }
-                )
-            } else {
-                format!(
-                    "2ch {} kbps {} pipeline",
-                    self.cfg.bitrate_kbps,
-                    if self.cfg.cbr { "CBR" } else { "CVBR" }
-                )
-            };
-            draw_text(
-                dc,
-                &sub_line,
-                self.s(22),
-                self.s(189),
-                self.s(244),
-                self.s(205),
-                self.fonts.small,
-                if self.master_dirty {
-                    COL_GOLD
+    unsafe fn paint_segmented_bar(
+        &self,
+        dc: HDC,
+        x_log: i32,
+        y_log: i32,
+        w_log: i32,
+        h_log: i32,
+        level: f32,
+        peak_hold: f32,
+    ) {
+        let p = self.pal();
+        let segs = 24;
+        let gap = 2;
+        let seg_w = (w_log - gap * (segs - 1)) / segs;
+        let lit = (level.clamp(0.0, 1.0) * segs as f32).round() as i32;
+        let pk = (peak_hold.clamp(0.0, 1.0) * (segs - 1) as f32).round() as i32;
+        for i in 0..segs {
+            let sx = x_log + i * (seg_w + gap);
+            let col = if i < lit {
+                if i >= 20 {
+                    p.sky // TE Orange hot zone
+                } else if i >= 15 {
+                    p.gold // Yellow
                 } else {
-                    COL_MUTED
-                },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            self.paint_switch(dc, self.s(262), self.s(179), self.cfg.enabled);
-        }
-
-        // --- Profiles Card (y = 214..264) ---
-        let detected = AudioProfile::detect(&self.cfg);
-        unsafe {
-            fill_round_rect(
-                dc,
-                self.s(12),
-                self.s(214),
-                self.s(308),
-                self.s(264),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
-            );
-            draw_text(
-                dc,
-                "Profiles",
-                self.s(20),
-                self.s(218),
-                self.s(160),
-                self.s(233),
-                self.fonts.bold,
-                COL_BRIGHT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            draw_text(
-                dc,
-                detected.map(|p| p.label()).unwrap_or("Custom"),
-                self.s(180),
-                self.s(218),
-                self.s(300),
-                self.s(233),
-                self.fonts.mono_tiny,
-                if detected.is_some() {
-                    COL_PURPLE
-                } else {
-                    COL_MUTED
-                },
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
-        let pw = 66;
-        let pgap = 5;
-        for (i, &prof) in AudioProfile::ALL.iter().enumerate() {
-            let bx = 20 + (i as i32) * (pw + pgap);
-            let active = detected == Some(prof);
-            let hov = self.hover == HitZone::ProfileBtn(i);
-            let act_col = if prof == AudioProfile::Boost {
-                COL_ROSE
+                    p.lime // Mint
+                }
+            } else if peak_hold > 0.04 && i == pk {
+                p.bright
             } else {
-                COL_PURPLE
+                rgb(0x1C, 0x1C, 0x20)
             };
-            let bg = if active {
-                act_col
-            } else if hov {
-                COL_HOVER
-            } else {
-                COL_INSET
-            };
-            let bdr = if active { act_col } else { COL_BORDER };
             unsafe {
-                fill_round_rect(
+                fill_rect(
                     dc,
-                    self.s(bx),
-                    self.s(236),
-                    self.s(bx + pw),
-                    self.s(258),
-                    self.s(5),
-                    bg,
-                    bdr,
-                );
-                draw_text(
-                    dc,
-                    prof.label(),
-                    self.s(bx),
-                    self.s(236),
-                    self.s(bx + pw),
-                    self.s(258),
-                    self.fonts.bold,
-                    if active { COL_BG } else { COL_TEXT },
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    self.s(sx),
+                    self.s(y_log),
+                    self.s(sx + seg_w),
+                    self.s(y_log + h_log),
+                    col,
                 );
             }
         }
+    }
 
-        // --- Volume Booster Card (y = 270..364) ---
-        let gain_text = if self.cfg.gain_db > 0 {
-            format!("+{} dB", self.cfg.gain_db)
+    unsafe fn paint_analog_vu(
+        &self,
+        dc: HDC,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        vu_level: f32,
+        raw_peak: f32,
+        ch_lbl: &str,
+    ) {
+        let active_light = self.cfg.enabled;
+        let bezel_outer = rgb(0x36, 0x3C, 0x46);
+        let bezel_inner = rgb(0x0A, 0x0B, 0x0E);
+        let glass_base = if active_light {
+            rgb(0x16, 0x11, 0x09)
         } else {
-            format!("{} dB", self.cfg.gain_db)
+            rgb(0x0E, 0x0F, 0x12)
         };
-        let gain_col = if self.cfg.gain_db > 15 {
-            COL_ROSE
-        } else if self.cfg.gain_db > 0 {
-            COL_LIME
+        let arc_col = if active_light {
+            rgb(0xDF, 0xA9, 0x52)
         } else {
-            COL_SKY
+            rgb(0x4E, 0x53, 0x5E)
         };
+        let tick_dim = if active_light {
+            rgb(0x8E, 0x6F, 0x3D)
+        } else {
+            rgb(0x3A, 0x3E, 0x47)
+        };
+        let red_col = rgb(0xE8, 0x4A, 0x50);
+        let needle_col = if active_light {
+            rgb(0xFF, 0xEC, 0xB3)
+        } else {
+            rgb(0x78, 0x7D, 0x88)
+        };
+
         unsafe {
+            // Clean single recessed rounded bezel (no square stroke_rect artifacts!)
             fill_round_rect(
                 dc,
-                self.s(12),
-                self.s(270),
-                self.s(308),
-                self.s(364),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(l),
+                self.s(t),
+                self.s(r),
+                self.s(b),
+                self.s(6),
+                bezel_inner,
+                bezel_outer,
             );
+            fill_round_rect(
+                dc,
+                self.s(l + 2),
+                self.s(t + 2),
+                self.s(r - 2),
+                self.s(b - 2),
+                self.s(4),
+                glass_base,
+                rgb(0x23, 0x1D, 0x14),
+            );
+
+            // Strictly clip ALL internal glow, arc, ticks, needle, and pivot hub inside the VU glass
+            let saved = SaveDC(dc);
+            let _ = IntersectClipRect(
+                dc,
+                self.s(l + 3),
+                self.s(t + 3),
+                self.s(r - 3),
+                self.s(b - 3),
+            );
+
+            let w = r - l;
+            let cx = (l + r) / 2;
+
+            // Seamless 12-layer warm studio lamp backlight (no concentric banding)
+            if active_light {
+                for step in 0..12 {
+                    let frac = step as f32 / 11.0; // 0 = widest/outermost, 1 = brightest inner core
+                    let ew = ((w + 36) as f32 * (1.0 - frac * 0.62)) as i32;
+                    let eh = (96.0 * (1.0 - frac * 0.62)) as i32;
+                    let ex = cx - ew / 2;
+                    let ey = b + 8 - (eh * 7) / 10;
+                    let col = if step < 4 {
+                        rgb(0xB8, 0x76, 0x22)
+                    } else if step < 8 {
+                        rgb(0xE0, 0x9C, 0x3A)
+                    } else {
+                        rgb(0xFF, 0xC8, 0x64)
+                    };
+                    fill_circle_alpha(dc, self.s(ex), self.s(ey), self.s(ew), self.s(eh), col, 8);
+                }
+            }
+            // Subtle curved glass sheen along upper edge
+            fill_circle_alpha(
+                dc,
+                self.s(l - 10),
+                self.s(t - 26),
+                self.s(w + 20),
+                self.s(38),
+                rgb(0xFF, 0xFF, 0xFF),
+                10,
+            );
+
+            // Wide authentic studio VU geometry: pivot recessed below glass edge, wide 98px span
+            let cy = b + 16;
+            let rad = 60;
+            // Subtle inner guide track arc
+            draw_arc_alpha(
+                dc,
+                self.s(cx),
+                self.s(cy),
+                self.s(rad - 5),
+                -45.0,
+                45.0,
+                1,
+                tick_dim,
+                110,
+            );
+            // Main calibrated scale arc: -45 deg .. +15 deg (amber) + +15 deg .. +45 deg (red overload)
+            draw_arc_polyline(
+                dc,
+                self.s(cx),
+                self.s(cy),
+                self.s(rad),
+                -45.0,
+                15.0,
+                self.s(2).max(2),
+                arc_col,
+            );
+            draw_arc_polyline(
+                dc,
+                self.s(cx),
+                self.s(cy),
+                self.s(rad),
+                15.0,
+                45.0,
+                self.s(2).max(2),
+                red_col,
+            );
+
+            // Major & minor radial scale ticks around the arc
+            let ticks: &[(f32, i32, bool)] = &[
+                (-44.0, 6, false), // -20
+                (-34.0, 3, false),
+                (-24.0, 5, false), // -10
+                (-14.0, 3, false),
+                (-4.0, 5, false),  // -3
+                (5.0, 3, false),
+                (15.0, 6, true),   // 0 dB
+                (25.0, 3, true),
+                (35.0, 4, true),
+                (44.0, 6, true),   // +3
+            ];
+            for &(deg, len, hot) in ticks {
+                let rad_a = (deg - 90.0).to_radians();
+                let x1 = self.s(cx) + (self.s(rad - len) as f32 * rad_a.cos()).round() as i32;
+                let y1 = self.s(cy) + (self.s(rad - len) as f32 * rad_a.sin()).round() as i32;
+                let x2 = self.s(cx) + (self.s(rad + 1) as f32 * rad_a.cos()).round() as i32;
+                let y2 = self.s(cy) + (self.s(rad + 1) as f32 * rad_a.sin()).round() as i32;
+                draw_line(dc, x1, y1, x2, y2, 1, if hot { red_col } else { arc_col });
+            }
+
+            // Crisp scale legends aligned right along the wide arc
+            let lbl_col = if active_light {
+                rgb(0xB8, 0x98, 0x62)
+            } else {
+                rgb(0x5A, 0x5F, 0x6B)
+            };
             draw_text(
                 dc,
-                "Volume Booster",
-                self.s(20),
-                self.s(276),
-                self.s(124),
-                self.s(294),
-                self.fonts.bold,
-                COL_BRIGHT,
+                "-20",
+                self.s(l + 10),
+                self.s(t + 20),
+                self.s(l + 36),
+                self.s(t + 31),
+                self.fonts.mono_tiny,
+                lbl_col,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            // Soft / Hard Clip pill
-            let hc_hov = self.hover == HitZone::HardClipToggle;
-            let hc_bg = if self.cfg.hard_clip {
-                COL_ROSE
-            } else if hc_hov {
-                COL_HOVER
-            } else {
-                COL_INSET
-            };
-            let hc_bdr = if self.cfg.hard_clip {
-                COL_ROSE
-            } else {
-                COL_BORDER
-            };
-            fill_round_rect(
-                dc,
-                self.s(126),
-                self.s(276),
-                self.s(184),
-                self.s(294),
-                self.s(5),
-                hc_bg,
-                hc_bdr,
-            );
             draw_text(
                 dc,
-                if self.cfg.hard_clip { "HARD" } else { "SOFT" },
-                self.s(126),
-                self.s(276),
-                self.s(184),
-                self.s(294),
+                "-6",
+                self.s(cx - 18),
+                self.s(t + 4),
+                self.s(cx + 2),
+                self.s(t + 15),
                 self.fonts.mono_tiny,
-                if self.cfg.hard_clip {
-                    COL_BG
-                } else {
-                    COL_MUTED
-                },
+                lbl_col,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            if self.telemetry.clipping {
-                fill_round_rect(
-                    dc,
-                    self.s(190),
-                    self.s(278),
-                    self.s(236),
-                    self.s(292),
-                    self.s(4),
-                    COL_INSET,
-                    COL_ROSE,
-                );
-                draw_text(
-                    dc,
-                    if self.cfg.hard_clip { "CLIP" } else { "LIMIT" },
-                    self.s(190),
-                    self.s(278),
-                    self.s(236),
-                    self.s(292),
-                    self.fonts.mono_tiny,
-                    COL_ROSE,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-            }
             draw_text(
                 dc,
-                &gain_text,
-                self.s(238),
-                self.s(276),
-                self.s(300),
-                self.s(294),
-                self.fonts.mono_bold,
-                gain_col,
+                "0",
+                self.s(cx + 10),
+                self.s(t + 5),
+                self.s(cx + 26),
+                self.s(t + 16),
+                self.fonts.mono_tiny,
+                red_col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "+3",
+                self.s(r - 34),
+                self.s(t + 20),
+                self.s(r - 10),
+                self.s(t + 31),
+                self.fonts.mono_tiny,
+                red_col,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-        }
+            draw_text(
+                dc,
+                "VU",
+                self.s(cx - 14),
+                self.s(t + 29),
+                self.s(cx + 14),
+                self.s(t + 40),
+                self.fonts.mono_tiny,
+                tick_dim,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
 
-        let btn_w = 52;
-        let btn_gap = 5;
-        for (i, (&db, &lbl)) in GAIN_PRESETS.iter().zip(GAIN_LABELS.iter()).enumerate() {
-            let bx = 20 + (i as i32) * (btn_w + btn_gap);
-            let active = self.cfg.gain_db == db;
-            let hovered = self.hover == HitZone::GainPreset(i);
-            let act_col = if db > 15 {
-                COL_ROSE
-            } else if db > 0 {
-                COL_LIME
-            } else {
-                COL_SKY
-            };
-            let fill = if active {
-                act_col
-            } else if hovered {
-                COL_HOVER
-            } else {
-                COL_INSET
-            };
-            let bdr = if active { act_col } else { COL_BORDER };
-            unsafe {
-                fill_round_rect(
+            // Sweeping damped analog needle with subtle cast shadow
+            let needle_deg = -44.0 + vu_level.clamp(0.0, 1.0) * 88.0;
+            let n_rad = (needle_deg - 90.0).to_radians();
+            let tip_r = self.s(rad + 3) as f32;
+            let nx = self.s(cx) + (tip_r * n_rad.cos()).round() as i32;
+            let ny = self.s(cy) + (tip_r * n_rad.sin()).round() as i32;
+            draw_line_alpha_f(
+                dc,
+                self.s(cx) + self.s(2),
+                self.s(cy),
+                nx + self.s(2),
+                ny + self.s(1),
+                (self.s(2) as f32).max(1.8),
+                rgb(0x00, 0x00, 0x00),
+                105,
+            );
+            draw_line_alpha_f(
+                dc,
+                self.s(cx),
+                self.s(cy),
+                nx,
+                ny,
+                (self.s(1) as f32 * 1.65).max(1.6),
+                needle_col,
+                255,
+            );
+
+            // Recessed dark bottom pivot shroud (clean semi-circle peeking up inside the bottom edge)
+            let shroud_r = self.s(13);
+            fill_circle_stroke(
+                dc,
+                self.s(cx) - shroud_r,
+                self.s(b - 4) - shroud_r / 2,
+                shroud_r * 2,
+                rgb(0x0D, 0x0F, 0x13),
+                rgb(0x3D, 0x35, 0x28),
+            );
+
+            // Channel tag (bottom-left) & glowing red peak LED (top-right)
+            draw_text(
+                dc,
+                ch_lbl,
+                self.s(l + 7),
+                self.s(b - 15),
+                self.s(l + 21),
+                self.s(b - 4),
+                self.fonts.mono_tiny,
+                arc_col,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let led_on = raw_peak > 0.85 && active_light;
+            if led_on {
+                fill_circle_alpha(
                     dc,
-                    self.s(bx),
-                    self.s(302),
-                    self.s(bx + btn_w),
-                    self.s(324),
-                    self.s(5),
-                    fill,
-                    bdr,
+                    self.s(r - 17),
+                    self.s(t + 3),
+                    self.s(14),
+                    self.s(14),
+                    red_col,
+                    90,
                 );
+            }
+            fill_circle_stroke(
+                dc,
+                self.s(r - 13),
+                self.s(t + 7),
+                self.s(6).max(5),
+                if led_on { red_col } else { rgb(0x2E, 0x15, 0x17) },
+                bezel_inner,
+            );
+
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
+    unsafe fn paint_rotary_knob(
+        &self,
+        dc: HDC,
+        cx_log: i32,
+        cy_log: i32,
+        outer_r_log: i32,
+        gain_db: i16,
+        hovered: bool,
+        dragging: bool,
+    ) {
+        let p = self.pal();
+        let cx = self.s(cx_log);
+        let cy = self.s(cy_log);
+        let outer_r = self.s(outer_r_log);
+        let cap_r = self.s(outer_r_log - 14);
+        let norm = ((gain_db - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32).clamp(0.0, 1.0);
+        let end_deg = -135.0 + norm * 270.0;
+        let arc_col = if gain_db >= 18 { p.rose } else { p.sky };
+
+        unsafe {
+            // Outer background track arc (-135..+135 deg)
+            draw_arc_polyline(
+                dc,
+                cx,
+                cy,
+                outer_r,
+                -135.0,
+                135.0,
+                self.s(4).max(3),
+                rgb(0x20, 0x23, 0x2C),
+            );
+            // Active illuminated LED arc (soft glow halo + crisp foreground arc)
+            if norm > 0.01 {
+                draw_arc_alpha(
+                    dc,
+                    cx,
+                    cy,
+                    outer_r,
+                    -135.0,
+                    end_deg,
+                    self.s(9).max(7),
+                    arc_col,
+                    52,
+                );
+                draw_arc_polyline(
+                    dc,
+                    cx,
+                    cy,
+                    outer_r,
+                    -135.0,
+                    end_deg,
+                    self.s(4).max(3),
+                    arc_col,
+                );
+            }
+            // Subtle outer notch ticks at -12, 0, +12, +30
+            for &deg in &[-135.0_f32, -58.0, 19.0, 135.0] {
+                let rad = (deg - 90.0).to_radians();
+                let x1 = cx + ((outer_r + self.s(3)) as f32 * rad.cos()) as i32;
+                let y1 = cy + ((outer_r + self.s(3)) as f32 * rad.sin()) as i32;
+                let x2 = cx + ((outer_r + self.s(6)) as f32 * rad.cos()) as i32;
+                let y2 = cy + ((outer_r + self.s(6)) as f32 * rad.sin()) as i32;
+                draw_line(dc, x1, y1, x2, y2, 1, p.subtle);
+            }
+
+            // Brushed metallic rotary dial cap
+            let rim_col = if dragging {
+                arc_col
+            } else if hovered {
+                p.bright
+            } else {
+                rgb(0x48, 0x4E, 0x5B)
+            };
+            let cap_fill = if self.cfg.ui_theme == UiTheme::AnalogRotary {
+                rgb(0x28, 0x2C, 0x35)
+            } else {
+                rgb(0x18, 0x1A, 0x22)
+            };
+            fill_circle_stroke(dc, cx - cap_r, cy - cap_r, cap_r * 2, cap_fill, rim_col);
+            let inner_r = cap_r - self.s(4).max(3);
+            fill_circle_stroke(
+                dc,
+                cx - inner_r,
+                cy - inner_r,
+                inner_r * 2,
+                rgb(0x12, 0x14, 0x1A),
+                rgb(0x28, 0x2C, 0x36),
+            );
+
+            // Rotating illuminated indicator line on cap rim
+            let pr = (end_deg - 90.0).to_radians();
+            let px1 = cx + ((cap_r - self.s(9)) as f32 * pr.cos()) as i32;
+            let py1 = cy + ((cap_r - self.s(9)) as f32 * pr.sin()) as i32;
+            let px2 = cx + ((cap_r - self.s(2)) as f32 * pr.cos()) as i32;
+            let py2 = cy + ((cap_r - self.s(2)) as f32 * pr.sin()) as i32;
+            draw_line(dc, px1, py1, px2, py2, self.s(2).max(2), arc_col);
+
+            // Centered dB readout inside knob
+            let gtxt = if gain_db > 0 {
+                format!("+{gain_db}")
+            } else {
+                format!("{gain_db}")
+            };
+            draw_text(
+                dc,
+                &gtxt,
+                cx - inner_r,
+                cy - self.s(11),
+                cx + inner_r,
+                cy + self.s(3),
+                self.fonts.mono_bold,
+                if gain_db >= 18 { p.rose } else { p.bright },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "dB",
+                cx - inner_r,
+                cy + self.s(2),
+                cx + inner_r,
+                cy + self.s(13),
+                self.fonts.mono_tiny,
+                p.muted,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
+    unsafe fn paint_bitrate_strip(&self, dc: HDC, top_y: i32, bottom_y: i32, pill_top: i32, pill_bot: i32) {
+        let p = self.pal();
+        let br_right = if self.cfg.bitrate_kbps == 0 {
+            format!("Auto ({}k)", self.telemetry.discord_bitrate_kbps)
+        } else {
+            format!("{}k (~{}k wire)", self.cfg.bitrate_kbps, self.cfg.bitrate_kbps + 25)
+        };
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(top_y),
+                self.s(308),
+                self.s(bottom_y),
+                self.s(p.card_r),
+                p.surface,
+                p.border,
+            );
+            draw_text(
+                dc,
+                "Voice Bitrate",
+                self.s(20),
+                self.s(top_y + 4),
+                self.s(146),
+                self.s(top_y + 20),
+                self.fonts.bold,
+                p.bright,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                &br_right,
+                self.s(148),
+                self.s(top_y + 4),
+                self.s(300),
+                self.s(top_y + 20),
+                self.fonts.mono_tiny,
+                p.sky,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let bw = 44;
+            let bgap = 4;
+            for (i, (&kbps, &lbl)) in BITRATE_PRESETS.iter().zip(BITRATE_LABELS.iter()).enumerate() {
+                let bx = 18 + (i as i32) * (bw + bgap);
+                let active = self.cfg.bitrate_kbps == kbps;
+                let hov = self.hover == HitZone::BitratePreset(i);
+                let bg = if active {
+                    p.sky
+                } else if hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if active || hov { p.sky } else { p.border };
+                self.paint_btn_box(dc, bx, pill_top, bx + bw, pill_bot, bg, bdr, active);
                 draw_text(
                     dc,
                     lbl,
                     self.s(bx),
-                    self.s(302),
-                    self.s(bx + btn_w),
-                    self.s(324),
-                    self.fonts.bold,
-                    if active { COL_BG } else { COL_TEXT },
+                    self.s(pill_top),
+                    self.s(bx + bw),
+                    self.s(pill_bot),
+                    self.fonts.mono_tiny,
+                    if active { p.on_accent } else { p.text },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
         }
+    }
 
-        unsafe {
-            self.paint_slider_bar(
-                dc,
-                24,
-                296,
-                344,
-                (self.cfg.gain_db - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32,
-                (0 - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32,
-                gain_col,
-            );
-        }
+    unsafe fn paint_tab_theme(&self, dc: HDC) {
+        let p = self.pal();
+        let descs = [
+            "01 · Native Onyx & Blurple · Horizontal booster",
+            "02 · Industrial OLED · 24-segment LED ladder",
+            "04 · Brushed rack · Twin analog needle VU meters",
+            "18 · Machined DAC OLED · Rotary potentiometer",
+            "04+ · Brushed VU Rack · Rotary potentiometer",
+        ];
 
-        // --- Global Hotkeys Quick Card (y = 370..468) ---
-        unsafe {
-            fill_round_rect(
-                dc,
-                self.s(12),
-                self.s(370),
-                self.s(308),
-                self.s(468),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
-            );
-            draw_text(
-                dc,
-                "Global Hotkeys",
-                self.s(20),
-                self.s(374),
-                self.s(200),
-                self.s(390),
-                self.fonts.bold,
-                COL_BRIGHT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let rows = [
-                ("Alt+Shift+S", "Show / hide overlay"),
-                ("Alt+Shift+T", "Toggle stereo ON / OFF"),
-                ("Alt+Shift+B", "Toggle gain boost"),
-                ("Alt+Shift+P", "Cycle audio profile"),
-            ];
-            for (i, (key, desc)) in rows.iter().enumerate() {
-                let ry = 392 + (i as i32) * 18;
+        for (i, (&theme, &desc)) in UiTheme::ALL.iter().zip(descs.iter()).enumerate() {
+            let cy = 172 + (i as i32) * 49;
+            let active = self.cfg.ui_theme == theme;
+            let hov = self.hover == HitZone::ThemeBtn(i);
+            let tp = theme_palette(theme);
+            let card_bg = if active {
+                p.hover
+            } else if hov {
+                p.hover
+            } else {
+                p.surface
+            };
+            let card_bdr = if active {
+                p.sky
+            } else if hov {
+                p.bright
+            } else {
+                p.border
+            };
+
+            unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(cy),
+                    self.s(308),
+                    self.s(cy + 44),
+                    self.s(p.card_r),
+                    card_bg,
+                    card_bdr,
+                );
+
+                // Mini live color preview swatch box (x = 20..56, y = cy+7..cy+37)
+                fill_round_rect(
+                    dc,
+                    self.s(20),
+                    self.s(cy + 7),
+                    self.s(56),
+                    self.s(cy + 37),
+                    self.s(5),
+                    tp.bg,
+                    tp.border,
+                );
+                // Top surface strip + accent dot inside mini preview
+                fill_rect(dc, self.s(23), self.s(cy + 11), self.s(53), self.s(cy + 18), tp.surface);
+                fill_circle(dc, self.s(25), self.s(cy + 22), self.s(10), tp.sky);
+                fill_circle(dc, self.s(39), self.s(cy + 24), self.s(7), tp.lime);
+
                 draw_text(
                     dc,
-                    key,
-                    self.s(20),
-                    self.s(ry),
-                    self.s(110),
-                    self.s(ry + 17),
-                    self.fonts.mono_tiny,
-                    COL_SKY,
+                    theme.label(),
+                    self.s(65),
+                    self.s(cy + 6),
+                    self.s(236),
+                    self.s(cy + 23),
+                    self.fonts.bold,
+                    if active { p.bright } else { p.text },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 draw_text(
                     dc,
                     desc,
-                    self.s(112),
-                    self.s(ry),
-                    self.s(300),
-                    self.s(ry + 17),
-                    self.fonts.small,
-                    COL_MUTED,
+                    self.s(65),
+                    self.s(cy + 23),
+                    self.s(298),
+                    self.s(cy + 38),
+                    self.fonts.tiny,
+                    p.muted,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
+
+                if active {
+                    fill_round_rect(
+                        dc,
+                        self.s(244),
+                        self.s(cy + 7),
+                        self.s(298),
+                        self.s(cy + 22),
+                        self.s(4),
+                        p.sky,
+                        p.sky,
+                    );
+                    draw_text(
+                        dc,
+                        "ACTIVE",
+                        self.s(244),
+                        self.s(cy + 7),
+                        self.s(298),
+                        self.s(cy + 22),
+                        self.fonts.mono_tiny,
+                        p.on_accent,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
             }
+        }
+
+        // Overlay Shortcuts & Tip Card (y = 420..468)
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(420),
+                self.s(308),
+                self.s(468),
+                self.s(p.card_r),
+                p.surface,
+                p.border,
+            );
+            draw_text(
+                dc,
+                "Alt+Shift+S",
+                self.s(20),
+                self.s(425),
+                self.s(110),
+                self.s(444),
+                self.fonts.mono_tiny,
+                p.sky,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "Show / hide overlay anytime",
+                self.s(112),
+                self.s(425),
+                self.s(300),
+                self.s(444),
+                self.fonts.small,
+                p.muted,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "◐ Header",
+                self.s(20),
+                self.s(445),
+                self.s(110),
+                self.s(463),
+                self.fonts.mono_tiny,
+                p.sky,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "Quick-cycle theme (L/R click)",
+                self.s(112),
+                self.s(445),
+                self.s(300),
+                self.s(463),
+                self.fonts.small,
+                p.muted,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
+    unsafe fn paint_tab_main(&self, dc: HDC) {
+        let p = self.pal();
+        let detected = AudioProfile::detect(&self.cfg);
+        let sub_line = if self.master_dirty {
+            "Rejoin voice channel to apply".to_string()
+        } else if self.cfg.bitrate_kbps == 0 {
+            format!(
+                "2ch Auto ({}k) {} pipeline",
+                self.telemetry.discord_bitrate_kbps,
+                if self.cfg.cbr { "CBR" } else { "CVBR" }
+            )
+        } else {
+            format!(
+                "2ch {} kbps {} pipeline",
+                self.cfg.bitrate_kbps,
+                if self.cfg.cbr { "CBR" } else { "CVBR" }
+            )
+        };
+
+        if self.cfg.ui_theme.uses_rotary() {
+            // --- Master Stereo Card (y = 172..212) ---
+            unsafe {
+                let m_bg = if self.hover == HitZone::MasterToggle {
+                    p.hover
+                } else {
+                    p.surface
+                };
+                let m_bdr = if self.cfg.enabled { p.sky } else { p.border };
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(172),
+                    self.s(308),
+                    self.s(212),
+                    self.s(p.card_r),
+                    m_bg,
+                    m_bdr,
+                );
+                draw_text(
+                    dc,
+                    "Stereo Microphone",
+                    self.s(22),
+                    self.s(176),
+                    self.s(244),
+                    self.s(193),
+                    self.fonts.bold,
+                    p.bright,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    &sub_line,
+                    self.s(22),
+                    self.s(192),
+                    self.s(244),
+                    self.s(208),
+                    self.fonts.small,
+                    if self.master_dirty { p.gold } else { p.muted },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_switch(dc, self.s(262), self.s(182), self.cfg.enabled);
+            }
+
+            // --- Spacious Interactive Rotary Gain Stage (y = 220..348) ---
+            unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(220),
+                    self.s(308),
+                    self.s(348),
+                    self.s(p.card_r),
+                    p.surface,
+                    p.border,
+                );
+                self.paint_rotary_knob(
+                    dc,
+                    74,
+                    284,
+                    44,
+                    self.cfg.gain_db,
+                    self.hover == HitZone::RotaryGain,
+                    self.dragging_rotary,
+                );
+                draw_text(
+                    dc,
+                    "PREAMP STAGE",
+                    self.s(138),
+                    self.s(226),
+                    self.s(246),
+                    self.s(242),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if self.telemetry.clipping {
+                    fill_round_rect(
+                        dc,
+                        self.s(252),
+                        self.s(226),
+                        self.s(299),
+                        self.s(242),
+                        self.s(4),
+                        p.inset,
+                        p.rose,
+                    );
+                    draw_text(
+                        dc,
+                        if self.cfg.hard_clip { "CLIP" } else { "LIMIT" },
+                        self.s(252),
+                        self.s(226),
+                        self.s(299),
+                        self.s(242),
+                        self.fonts.mono_tiny,
+                        p.rose,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                } else if self.cfg.gain_db != 0 {
+                    let rst_hov = self.hover == HitZone::GainResetBtn;
+                    self.paint_btn_box(
+                        dc,
+                        256,
+                        226,
+                        299,
+                        242,
+                        if rst_hov { p.hover } else { p.inset },
+                        if rst_hov { p.sky } else { p.border },
+                        false,
+                    );
+                    draw_text(
+                        dc,
+                        "0 dB",
+                        self.s(256),
+                        self.s(226),
+                        self.s(299),
+                        self.s(242),
+                        self.fonts.mono_tiny,
+                        p.text,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+
+                // Row 1 (y = 248..274): Limiter segmented hardware switch (SOFT LIM | HARD CLIP)
+                let soft_on = !self.cfg.hard_clip;
+                let soft_hov = self.hover == HitZone::SoftLimBtn;
+                let hard_on = self.cfg.hard_clip;
+                let hard_hov = self.hover == HitZone::HardLimBtn;
+                self.paint_btn_box(
+                    dc,
+                    138,
+                    248,
+                    217,
+                    274,
+                    if soft_on {
+                        p.sky
+                    } else if soft_hov {
+                        p.hover
+                    } else {
+                        p.inset
+                    },
+                    if soft_on { p.sky } else { p.border },
+                    soft_on,
+                );
+                draw_text(
+                    dc,
+                    "SOFT LIM",
+                    self.s(138),
+                    self.s(248),
+                    self.s(217),
+                    self.s(274),
+                    self.fonts.mono_tiny,
+                    if soft_on { p.on_accent } else { p.muted },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_btn_box(
+                    dc,
+                    221,
+                    248,
+                    299,
+                    274,
+                    if hard_on {
+                        p.rose
+                    } else if hard_hov {
+                        p.hover
+                    } else {
+                        p.inset
+                    },
+                    if hard_on { p.rose } else { p.border },
+                    hard_on,
+                );
+                draw_text(
+                    dc,
+                    "HARD CLIP",
+                    self.s(221),
+                    self.s(248),
+                    self.s(299),
+                    self.s(274),
+                    self.fonts.mono_tiny,
+                    if hard_on { p.on_accent } else { p.muted },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                // Row 2 (y = 280..306): Authentic studio preamp switches (HPF 80Hz | COMPRESS)
+                let hpf_on = self.cfg.hpf_enabled;
+                let hpf_hov = self.hover == HitZone::HpfToggle;
+                self.paint_btn_box(
+                    dc,
+                    138,
+                    280,
+                    217,
+                    306,
+                    if hpf_on {
+                        p.lime
+                    } else if hpf_hov {
+                        p.hover
+                    } else {
+                        p.inset
+                    },
+                    if hpf_on { p.lime } else { p.border },
+                    hpf_on,
+                );
+                draw_text(
+                    dc,
+                    "HPF 80Hz",
+                    self.s(138),
+                    self.s(280),
+                    self.s(217),
+                    self.s(306),
+                    self.fonts.mono_tiny,
+                    if hpf_on { p.on_accent } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let cmp_on = self.cfg.compressor;
+                let cmp_hov = self.hover == HitZone::CompToggle;
+                self.paint_btn_box(
+                    dc,
+                    221,
+                    280,
+                    299,
+                    306,
+                    if cmp_on {
+                        p.sky
+                    } else if cmp_hov {
+                        p.hover
+                    } else {
+                        p.inset
+                    },
+                    if cmp_on { p.sky } else { p.border },
+                    cmp_on,
+                );
+                draw_text(
+                    dc,
+                    "COMPRESS",
+                    self.s(221),
+                    self.s(280),
+                    self.s(299),
+                    self.s(306),
+                    self.fonts.mono_tiny,
+                    if cmp_on { p.on_accent } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                // Row 3 (y = 313..339): Live Stereo Phase Correlation Strip (Φ -1..0..+1)
+                fill_round_rect(
+                    dc,
+                    self.s(138),
+                    self.s(313),
+                    self.s(299),
+                    self.s(339),
+                    self.s(p.btn_r),
+                    p.inset,
+                    p.border,
+                );
+                draw_text(
+                    dc,
+                    "Φ",
+                    self.s(144),
+                    self.s(313),
+                    self.s(158),
+                    self.s(339),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let cl = self.s(159);
+                let cw = self.s(92);
+                let cy = self.s(323);
+                let ch = self.s(5).max(4);
+                fill_round_rect(dc, cl, cy, cl + cw, cy + ch, ch, rgb(0x1E, 0x21, 0x2A), rgb(0x1E, 0x21, 0x2A));
+                let c_mid = cl + cw / 2;
+                fill_rect(dc, c_mid, cy - 1, c_mid + 1, cy + ch + 1, p.border);
+                if self.telemetry.active {
+                    let norm = ((self.smooth_corr + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let mx = cl + ((cw as f32) * norm) as i32;
+                    let c_col = if self.smooth_corr < -0.35 {
+                        p.rose
+                    } else if self.smooth_corr > 0.96 {
+                        p.gold
+                    } else {
+                        p.lime
+                    };
+                    let (fl, fr) = if mx >= c_mid { (c_mid, mx) } else { (mx, c_mid) };
+                    if fr - fl >= 2 {
+                        fill_round_rect(dc, fl, cy, fr, cy + ch, ch, c_col, c_col);
+                    }
+                    fill_rect(dc, mx - 1, cy - 1, mx + 2, cy + ch + 1, p.bright);
+                }
+                let ph_s = if self.telemetry.gate_closed {
+                    "GATE".to_string()
+                } else if self.telemetry.active {
+                    format!("{:+.2}", self.smooth_corr)
+                } else {
+                    "0.00".to_string()
+                };
+                draw_text(
+                    dc,
+                    &ph_s,
+                    self.s(254),
+                    self.s(313),
+                    self.s(294),
+                    self.s(339),
+                    self.fonts.mono_tiny,
+                    if self.telemetry.active { p.bright } else { p.subtle },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // --- Profiles Card (y = 356..408) ---
+            unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(356),
+                    self.s(308),
+                    self.s(408),
+                    self.s(p.card_r),
+                    p.surface,
+                    p.border,
+                );
+                draw_text(
+                    dc,
+                    "Profiles",
+                    self.s(20),
+                    self.s(360),
+                    self.s(160),
+                    self.s(375),
+                    self.fonts.bold,
+                    p.bright,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    detected.map(|pr| pr.label()).unwrap_or("Custom"),
+                    self.s(180),
+                    self.s(360),
+                    self.s(300),
+                    self.s(375),
+                    self.fonts.mono_tiny,
+                    if detected.is_some() { p.sky } else { p.muted },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            let pw = 66;
+            let pgap = 5;
+            for (i, &prof) in AudioProfile::ALL.iter().enumerate() {
+                let bx = 20 + (i as i32) * (pw + pgap);
+                let active = detected == Some(prof);
+                let hov = self.hover == HitZone::ProfileBtn(i);
+                let act_col = if prof == AudioProfile::Boost { p.rose } else { p.sky };
+                let bg = if active {
+                    act_col
+                } else if hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if active { act_col } else { p.border };
+                unsafe {
+                    self.paint_btn_box(dc, bx, 378, bx + pw, 401, bg, bdr, active);
+                    draw_text(
+                        dc,
+                        prof.label(),
+                        self.s(bx),
+                        self.s(378),
+                        self.s(bx + pw),
+                        self.s(401),
+                        self.fonts.bold,
+                        if active { p.on_accent } else { p.text },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
+
+            // --- Quick Voice Bitrate Card (y = 416..468) ---
+            unsafe { self.paint_bitrate_strip(dc, 416, 468, 439, 461) };
+        } else {
+            // --- Optimized Horizontal Layout (01 Mana, 02 Field OLED, 04 Analog VU Rack) ---
+            // Master Stereo Card (y = 172..214)
+            unsafe {
+                let m_bg = if self.hover == HitZone::MasterToggle {
+                    p.hover
+                } else {
+                    p.surface
+                };
+                let m_bdr = if self.cfg.enabled { p.sky } else { p.border };
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(172),
+                    self.s(308),
+                    self.s(214),
+                    self.s(p.card_r),
+                    m_bg,
+                    m_bdr,
+                );
+                draw_text(
+                    dc,
+                    "Stereo Microphone",
+                    self.s(22),
+                    self.s(176),
+                    self.s(244),
+                    self.s(194),
+                    self.fonts.bold,
+                    p.bright,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    &sub_line,
+                    self.s(22),
+                    self.s(193),
+                    self.s(244),
+                    self.s(210),
+                    self.fonts.small,
+                    if self.master_dirty { p.gold } else { p.muted },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.paint_switch(dc, self.s(262), self.s(183), self.cfg.enabled);
+            }
+
+            // Profiles Card (y = 222..276)
+            unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(222),
+                    self.s(308),
+                    self.s(276),
+                    self.s(p.card_r),
+                    p.surface,
+                    p.border,
+                );
+                draw_text(
+                    dc,
+                    "Profiles",
+                    self.s(20),
+                    self.s(226),
+                    self.s(160),
+                    self.s(242),
+                    self.fonts.bold,
+                    p.bright,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    detected.map(|pr| pr.label()).unwrap_or("Custom"),
+                    self.s(180),
+                    self.s(226),
+                    self.s(300),
+                    self.s(242),
+                    self.fonts.mono_tiny,
+                    if detected.is_some() { p.sky } else { p.muted },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            let pw = 66;
+            let pgap = 5;
+            for (i, &prof) in AudioProfile::ALL.iter().enumerate() {
+                let bx = 20 + (i as i32) * (pw + pgap);
+                let active = detected == Some(prof);
+                let hov = self.hover == HitZone::ProfileBtn(i);
+                let act_col = if prof == AudioProfile::Boost { p.rose } else { p.sky };
+                let bg = if active {
+                    act_col
+                } else if hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if active { act_col } else { p.border };
+                unsafe {
+                    self.paint_btn_box(dc, bx, 246, bx + pw, 269, bg, bdr, active);
+                    draw_text(
+                        dc,
+                        prof.label(),
+                        self.s(bx),
+                        self.s(246),
+                        self.s(bx + pw),
+                        self.s(269),
+                        self.fonts.bold,
+                        if active { p.on_accent } else { p.text },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
+
+            // Volume Booster Card (y = 284..394)
+            let gain_text = if self.cfg.gain_db > 0 {
+                format!("+{} dB", self.cfg.gain_db)
+            } else {
+                format!("{} dB", self.cfg.gain_db)
+            };
+            let gain_col = if self.cfg.gain_db > 15 {
+                p.rose
+            } else if self.cfg.gain_db > 0 {
+                p.lime
+            } else {
+                p.sky
+            };
+            unsafe {
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(284),
+                    self.s(308),
+                    self.s(394),
+                    self.s(p.card_r),
+                    p.surface,
+                    p.border,
+                );
+                draw_text(
+                    dc,
+                    "Volume Booster",
+                    self.s(20),
+                    self.s(291),
+                    self.s(124),
+                    self.s(309),
+                    self.fonts.bold,
+                    p.bright,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let hc_hov = self.hover == HitZone::HardClipToggle;
+                let hc_bg = if self.cfg.hard_clip {
+                    p.rose
+                } else if hc_hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let hc_bdr = if self.cfg.hard_clip { p.rose } else { p.border };
+                self.paint_btn_box(dc, 126, 291, 184, 309, hc_bg, hc_bdr, self.cfg.hard_clip);
+                draw_text(
+                    dc,
+                    if self.cfg.hard_clip { "HARD" } else { "SOFT" },
+                    self.s(126),
+                    self.s(291),
+                    self.s(184),
+                    self.s(309),
+                    self.fonts.mono_tiny,
+                    if self.cfg.hard_clip { p.on_accent } else { p.muted },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if self.telemetry.clipping {
+                    fill_round_rect(
+                        dc,
+                        self.s(190),
+                        self.s(293),
+                        self.s(236),
+                        self.s(307),
+                        self.s(4),
+                        p.inset,
+                        p.rose,
+                    );
+                    draw_text(
+                        dc,
+                        if self.cfg.hard_clip { "CLIP" } else { "LIMIT" },
+                        self.s(190),
+                        self.s(293),
+                        self.s(236),
+                        self.s(307),
+                        self.fonts.mono_tiny,
+                        p.rose,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                draw_text(
+                    dc,
+                    &gain_text,
+                    self.s(238),
+                    self.s(291),
+                    self.s(300),
+                    self.s(309),
+                    self.fonts.mono_bold,
+                    gain_col,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            let btn_w = 52;
+            let btn_gap = 5;
+            for (i, (&db, &lbl)) in GAIN_PRESETS.iter().zip(GAIN_LABELS.iter()).enumerate() {
+                let bx = 20 + (i as i32) * (btn_w + btn_gap);
+                let active = self.cfg.gain_db == db;
+                let hovered = self.hover == HitZone::GainPreset(i);
+                let act_col = if db > 15 { p.rose } else { p.sky };
+                let fill = if active {
+                    act_col
+                } else if hovered {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if active { act_col } else { p.border };
+                unsafe {
+                    self.paint_btn_box(dc, bx, 318, bx + btn_w, 342, fill, bdr, active);
+                    draw_text(
+                        dc,
+                        lbl,
+                        self.s(bx),
+                        self.s(318),
+                        self.s(bx + btn_w),
+                        self.s(342),
+                        self.fonts.bold,
+                        if active { p.on_accent } else { p.text },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
+
+            unsafe {
+                self.paint_slider_bar(
+                    dc,
+                    24,
+                    296,
+                    362,
+                    (self.cfg.gain_db - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32,
+                    (0 - MIN_GAIN_DB) as f32 / (MAX_GAIN_DB - MIN_GAIN_DB) as f32,
+                    gain_col,
+                );
+                // Calibrated scale legend underneath gain slider
+                draw_text(
+                    dc,
+                    "-12 dB",
+                    self.s(20),
+                    self.s(374),
+                    self.s(72),
+                    self.s(389),
+                    self.fonts.mono_tiny,
+                    p.subtle,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    "0 dB",
+                    self.s(84),
+                    self.s(374),
+                    self.s(122),
+                    self.s(389),
+                    self.fonts.mono_tiny,
+                    p.muted,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_text(
+                    dc,
+                    "+30 dB · Scroll / Dbl-click",
+                    self.s(146),
+                    self.s(374),
+                    self.s(300),
+                    self.s(389),
+                    self.fonts.mono_tiny,
+                    p.subtle,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // --- Quick Voice Bitrate Card (y = 402..464) ---
+            unsafe { self.paint_bitrate_strip(dc, 402, 464, 428, 453) };
         }
     }
 
     unsafe fn paint_tab_dsp(&self, dc: HDC) {
+        let p = self.pal();
         // --- Spatial Card (y = 170..268) ---
         unsafe {
             fill_round_rect(
@@ -2683,9 +4246,9 @@ impl UiState {
                 self.s(170),
                 self.s(308),
                 self.s(268),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
             draw_text(
                 dc,
@@ -2695,32 +4258,28 @@ impl UiState {
                 self.s(200),
                 self.s(192),
                 self.fonts.bold,
-                COL_BRIGHT,
+                p.bright,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             // Swap L/R toggle pill
             let sw_hov = self.hover == HitZone::SwapLrToggle;
             let sw_bg = if self.cfg.swap_lr {
-                COL_PURPLE
+                p.sky
             } else if sw_hov {
-                COL_HOVER
+                p.hover
             } else {
-                COL_INSET
+                p.inset
             };
-            fill_round_rect(
+            self.paint_btn_box(
                 dc,
-                self.s(234),
-                self.s(175),
-                self.s(300),
-                self.s(193),
-                self.s(5),
+                234,
+                175,
+                300,
+                193,
                 sw_bg,
-                if self.cfg.swap_lr {
-                    COL_PURPLE
-                } else {
-                    COL_BORDER
-                },
+                if self.cfg.swap_lr { p.sky } else { p.border },
+                self.cfg.swap_lr,
             );
             draw_text(
                 dc,
@@ -2730,7 +4289,7 @@ impl UiState {
                 self.s(300),
                 self.s(193),
                 self.fonts.tiny,
-                if self.cfg.swap_lr { COL_BG } else { COL_TEXT },
+                if self.cfg.swap_lr { p.on_accent } else { p.text },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
@@ -2743,7 +4302,7 @@ impl UiState {
                 self.s(76),
                 self.s(214),
                 self.fonts.small,
-                COL_TEXT,
+                p.text,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             self.paint_slider_bar(
@@ -2754,9 +4313,9 @@ impl UiState {
                 (self.cfg.stereo_width as f32) / 200.0,
                 0.5,
                 if self.cfg.stereo_width == 0 {
-                    COL_GOLD
+                    p.gold
                 } else {
-                    COL_SKY
+                    p.sky
                 },
             );
             draw_text(
@@ -2767,7 +4326,7 @@ impl UiState {
                 self.s(300),
                 self.s(214),
                 self.fonts.mono_tiny,
-                COL_BRIGHT,
+                p.bright,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
@@ -2780,7 +4339,7 @@ impl UiState {
                 self.s(76),
                 self.s(234),
                 self.fonts.small,
-                COL_TEXT,
+                p.text,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             self.paint_slider_bar(
@@ -2790,7 +4349,7 @@ impl UiState {
                 225,
                 (self.cfg.balance + 100) as f32 / 200.0,
                 0.5,
-                COL_PURPLE,
+                p.purple,
             );
             let bal_txt = if self.cfg.balance == 0 {
                 "C".to_string()
@@ -2807,7 +4366,7 @@ impl UiState {
                 self.s(300),
                 self.s(234),
                 self.fonts.mono_tiny,
-                COL_BRIGHT,
+                p.bright,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
@@ -2820,7 +4379,7 @@ impl UiState {
                 self.s(64),
                 self.s(260),
                 self.fonts.small,
-                COL_TEXT,
+                p.text,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let hw = 44;
@@ -2830,23 +4389,14 @@ impl UiState {
                 let active = self.cfg.haas_ms == ms;
                 let hov = self.hover == HitZone::HaasPreset(i);
                 let bg = if active {
-                    if ms == 0 { COL_SKY } else { COL_LIME }
+                    if ms == 0 { p.sky } else { p.lime }
                 } else if hov {
-                    COL_HOVER
+                    p.hover
                 } else {
-                    COL_INSET
+                    p.inset
                 };
-                let bdr = if active { bg } else { COL_BORDER };
-                fill_round_rect(
-                    dc,
-                    self.s(bx),
-                    self.s(240),
-                    self.s(bx + hw),
-                    self.s(260),
-                    self.s(5),
-                    bg,
-                    bdr,
-                );
+                let bdr = if active { bg } else { p.border };
+                self.paint_btn_box(dc, bx, 240, bx + hw, 260, bg, bdr, active);
                 draw_text(
                     dc,
                     lbl,
@@ -2855,7 +4405,7 @@ impl UiState {
                     self.s(bx + hw),
                     self.s(260),
                     self.fonts.tiny,
-                    if active { COL_BG } else { COL_TEXT },
+                    if active { p.on_accent } else { p.text },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -2869,9 +4419,9 @@ impl UiState {
                 self.s(274),
                 self.s(308),
                 self.s(372),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
             draw_text(
                 dc,
@@ -2881,19 +4431,19 @@ impl UiState {
                 self.s(200),
                 self.s(296),
                 self.fonts.bold,
-                COL_BRIGHT,
+                p.bright,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let rst_hov = self.hover == HitZone::EqResetBtn;
-            fill_round_rect(
+            self.paint_btn_box(
                 dc,
-                self.s(252),
-                self.s(279),
-                self.s(300),
-                self.s(297),
-                self.s(5),
-                if rst_hov { COL_HOVER } else { COL_INSET },
-                if rst_hov { COL_SKY } else { COL_BORDER },
+                252,
+                279,
+                300,
+                297,
+                if rst_hov { p.hover } else { p.inset },
+                if rst_hov { p.sky } else { p.border },
+                false,
             );
             draw_text(
                 dc,
@@ -2903,14 +4453,14 @@ impl UiState {
                 self.s(300),
                 self.s(297),
                 self.fonts.tiny,
-                COL_TEXT,
+                p.text,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             let eq_rows = [
-                ("Bass", self.cfg.eq_bass_db, 301, COL_ROSE),
-                ("Mid", self.cfg.eq_mid_db, 323, COL_GOLD),
-                ("Treble", self.cfg.eq_treble_db, 345, COL_SKY),
+                ("Bass", self.cfg.eq_bass_db, 301, p.rose),
+                ("Mid", self.cfg.eq_mid_db, 323, p.gold),
+                ("Treble", self.cfg.eq_treble_db, 345, p.sky),
             ];
             for (lbl, db, y, col) in eq_rows {
                 draw_text(
@@ -2921,7 +4471,7 @@ impl UiState {
                     self.s(76),
                     self.s(y + 18),
                     self.fonts.small,
-                    COL_TEXT,
+                    p.text,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 let frac = (db - MIN_EQ_DB) as f32 / (MAX_EQ_DB - MIN_EQ_DB) as f32;
@@ -2939,7 +4489,7 @@ impl UiState {
                     self.s(300),
                     self.s(y + 18),
                     self.fonts.mono_tiny,
-                    if db == 0 { COL_MUTED } else { COL_BRIGHT },
+                    if db == 0 { p.muted } else { p.bright },
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -2953,9 +4503,9 @@ impl UiState {
                 self.s(378),
                 self.s(308),
                 self.s(468),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
             draw_text(
                 dc,
@@ -2965,7 +4515,7 @@ impl UiState {
                 self.s(220),
                 self.s(398),
                 self.fonts.bold,
-                COL_BRIGHT,
+                p.bright,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             if self.telemetry.gate_closed {
@@ -2977,36 +4527,27 @@ impl UiState {
                     self.s(300),
                     self.s(398),
                     self.fonts.mono_tiny,
-                    COL_PURPLE,
+                    p.sky,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
 
             let dyn_btns = [
-                (HitZone::HpfToggle, "HPF 80Hz", self.cfg.hpf_enabled, 20, 110, COL_LIME),
-                (HitZone::CompToggle, "Compress", self.cfg.compressor, 115, 205, COL_SKY),
-                (HitZone::HardClipToggle, "Hard Clip", self.cfg.hard_clip, 210, 300, COL_ROSE),
+                (HitZone::HpfToggle, "HPF 80Hz", self.cfg.hpf_enabled, 20, 110, p.lime),
+                (HitZone::CompToggle, "Compress", self.cfg.compressor, 115, 205, p.sky),
+                (HitZone::HardClipToggle, "Hard Clip", self.cfg.hard_clip, 210, 300, p.rose),
             ];
             for (hz, lbl, on, l, r, col) in dyn_btns {
                 let hov = self.hover == hz;
                 let bg = if on {
                     col
                 } else if hov {
-                    COL_HOVER
+                    p.hover
                 } else {
-                    COL_INSET
+                    p.inset
                 };
-                let bdr = if on { col } else { COL_BORDER };
-                fill_round_rect(
-                    dc,
-                    self.s(l),
-                    self.s(404),
-                    self.s(r),
-                    self.s(426),
-                    self.s(5),
-                    bg,
-                    bdr,
-                );
+                let bdr = if on { col } else { p.border };
+                self.paint_btn_box(dc, l, 404, r, 426, bg, bdr, on);
                 draw_text(
                     dc,
                     lbl,
@@ -3015,7 +4556,7 @@ impl UiState {
                     self.s(r),
                     self.s(426),
                     self.fonts.bold,
-                    if on { COL_BG } else { COL_TEXT },
+                    if on { p.on_accent } else { p.text },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -3028,7 +4569,7 @@ impl UiState {
                 self.s(64),
                 self.s(458),
                 self.fonts.small,
-                COL_TEXT,
+                p.text,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let gw = 44;
@@ -3038,23 +4579,14 @@ impl UiState {
                 let active = self.cfg.gate_db == db;
                 let hov = self.hover == HitZone::GatePreset(i);
                 let bg = if active {
-                    if db == GATE_OFF_DB { COL_SKY } else { COL_PURPLE }
+                    if db == GATE_OFF_DB { p.sky } else { p.purple }
                 } else if hov {
-                    COL_HOVER
+                    p.hover
                 } else {
-                    COL_INSET
+                    p.inset
                 };
-                let bdr = if active { bg } else { COL_BORDER };
-                fill_round_rect(
-                    dc,
-                    self.s(bx),
-                    self.s(438),
-                    self.s(bx + gw),
-                    self.s(458),
-                    self.s(5),
-                    bg,
-                    bdr,
-                );
+                let bdr = if active { bg } else { p.border };
+                self.paint_btn_box(dc, bx, 438, bx + gw, 458, bg, bdr, active);
                 draw_text(
                     dc,
                     lbl,
@@ -3063,7 +4595,7 @@ impl UiState {
                     self.s(bx + gw),
                     self.s(458),
                     self.fonts.tiny,
-                    if active { COL_BG } else { COL_TEXT },
+                    if active { p.on_accent } else { p.text },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -3071,6 +4603,7 @@ impl UiState {
     }
 
     unsafe fn paint_tab_codec(&self, dc: HDC) {
+        let p = self.pal();
         // --- Voice Bitrate Card (y = 170..222) ---
         let br_right = if self.cfg.bitrate_kbps == 0 {
             format!("Auto ({}k)", self.telemetry.discord_bitrate_kbps)
@@ -3084,9 +4617,9 @@ impl UiState {
                 self.s(170),
                 self.s(308),
                 self.s(222),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
             draw_text(
                 dc,
@@ -3096,7 +4629,7 @@ impl UiState {
                 self.s(146),
                 self.s(190),
                 self.fonts.bold,
-                COL_BRIGHT,
+                p.bright,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
@@ -3107,7 +4640,7 @@ impl UiState {
                 self.s(300),
                 self.s(190),
                 self.fonts.mono_tiny,
-                COL_SKY,
+                p.sky,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let bw = 44;
@@ -3118,24 +4651,15 @@ impl UiState {
                 let active = self.cfg.bitrate_kbps == kbps;
                 let hov = self.hover == HitZone::BitratePreset(i);
                 let bg = if active {
-                    COL_SKY
+                    p.sky
                 } else if hov {
-                    COL_HOVER
+                    p.hover
                 } else {
-                    COL_INSET
+                    p.inset
                 };
-                let bdr = if active || hov { COL_SKY } else { COL_BORDER };
-                let fg = if active { COL_INSET } else { COL_TEXT };
-                fill_round_rect(
-                    dc,
-                    self.s(bx),
-                    self.s(194),
-                    self.s(bx + bw),
-                    self.s(216),
-                    self.s(5),
-                    bg,
-                    bdr,
-                );
+                let bdr = if active || hov { p.sky } else { p.border };
+                let fg = if active { p.on_accent } else { p.text };
+                self.paint_btn_box(dc, bx, 194, bx + bw, 216, bg, bdr, active);
                 draw_text(
                     dc,
                     lbl,
@@ -3158,9 +4682,9 @@ impl UiState {
                 self.s(228),
                 self.s(308),
                 self.s(394),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
         }
         let values = [
@@ -3186,8 +4710,8 @@ impl UiState {
                         self.s(305),
                         self.s(ry + 18),
                         self.s(4),
-                        COL_HOVER,
-                        COL_HOVER,
+                        p.hover,
+                        p.hover,
                     );
                 }
             }
@@ -3208,7 +4732,7 @@ impl UiState {
                     self.s(21),
                     self.s(ry + 6),
                     self.s(5),
-                    if on { COL_LIME } else { COL_SUBTLE },
+                    if on { p.lime } else { p.subtle },
                 );
                 draw_text(
                     dc,
@@ -3218,7 +4742,7 @@ impl UiState {
                     self.s(252),
                     self.s(ry + 18),
                     self.fonts.reg,
-                    if on { COL_BRIGHT } else { COL_MUTED },
+                    if on { p.bright } else { p.muted },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 draw_text(
@@ -3229,7 +4753,7 @@ impl UiState {
                     self.s(300),
                     self.s(ry + 18),
                     self.fonts.mono_tiny,
-                    if on { COL_SKY } else { COL_SUBTLE },
+                    if on { p.sky } else { p.subtle },
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -3244,21 +4768,21 @@ impl UiState {
                 self.s(400),
                 self.s(308),
                 self.s(468),
-                self.s(8),
-                COL_SURFACE,
-                COL_BORDER,
+                self.s(p.card_r),
+                p.surface,
+                p.border,
             );
 
             let snd_hov = self.hover == HitZone::OpenSoundBtn;
-            fill_round_rect(
+            self.paint_btn_box(
                 dc,
-                self.s(18),
-                self.s(406),
-                self.s(108),
-                self.s(432),
-                self.s(6),
-                if snd_hov { COL_HOVER } else { COL_INSET },
-                if snd_hov { COL_SKY } else { COL_BORDER },
+                18,
+                406,
+                108,
+                432,
+                if snd_hov { p.hover } else { p.inset },
+                if snd_hov { p.sky } else { p.border },
+                false,
             );
             draw_text(
                 dc,
@@ -3268,20 +4792,20 @@ impl UiState {
                 self.s(108),
                 self.s(432),
                 self.fonts.bold,
-                COL_TEXT,
+                p.text,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             let chk_mic_hov = self.hover == HitZone::WasapiRecheck;
-            fill_round_rect(
+            self.paint_btn_box(
                 dc,
-                self.s(114),
-                self.s(406),
-                self.s(204),
-                self.s(432),
-                self.s(6),
-                if chk_mic_hov { COL_HOVER } else { COL_INSET },
-                if chk_mic_hov { COL_SKY } else { COL_BORDER },
+                114,
+                406,
+                204,
+                432,
+                if chk_mic_hov { p.hover } else { p.inset },
+                if chk_mic_hov { p.sky } else { p.border },
+                false,
             );
             draw_text(
                 dc,
@@ -3291,20 +4815,20 @@ impl UiState {
                 self.s(204),
                 self.s(432),
                 self.fonts.bold,
-                COL_TEXT,
+                p.text,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             let upd_hov = self.hover == HitZone::CheckUpdateBtn;
-            fill_round_rect(
+            self.paint_btn_box(
                 dc,
-                self.s(210),
-                self.s(406),
-                self.s(302),
-                self.s(432),
-                self.s(6),
-                if upd_hov { COL_HOVER } else { COL_INSET },
-                if upd_hov { COL_SKY } else { COL_BORDER },
+                210,
+                406,
+                302,
+                432,
+                if upd_hov { p.hover } else { p.inset },
+                if upd_hov { p.sky } else { p.border },
+                false,
             );
             draw_text(
                 dc,
@@ -3314,12 +4838,15 @@ impl UiState {
                 self.s(302),
                 self.s(432),
                 self.fonts.bold,
-                COL_BRIGHT,
+                p.bright,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             let st_txt = if upd_msg.is_empty() {
-                format!("Installed v{} · Right-click bitrate for finer steps", updater::APP_VERSION)
+                format!(
+                    "Installed v{} · Right-click bitrate for finer steps",
+                    updater::APP_VERSION
+                )
             } else {
                 upd_msg
             };
@@ -3331,13 +4858,14 @@ impl UiState {
                 self.s(302),
                 self.s(462),
                 self.fonts.tiny,
-                COL_MUTED,
+                p.muted,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
     }
 
     unsafe fn paint_footer(&self, dc: HDC) {
+        let p = self.pal();
         let link_hovered = self.hover == HitZone::CreditsLink;
         unsafe {
             draw_text(
@@ -3352,21 +4880,22 @@ impl UiState {
                 } else {
                     self.fonts.bold
                 },
-                if link_hovered { COL_ROSE } else { COL_PURPLE },
+                if link_hovered { p.rose } else { p.sky },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text(
                 dc,
                 &format!(
-                    "v{} · Alt+Shift+S hide/show · Drag header",
-                    updater::APP_VERSION
+                    "v{} · {} · Alt+Shift+S",
+                    updater::APP_VERSION,
+                    self.cfg.ui_theme.short_label()
                 ),
                 self.s(12),
                 self.s(494),
                 self.s(308),
                 self.s(511),
                 self.fonts.small,
-                COL_SUBTLE,
+                p.subtle,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
@@ -3382,6 +4911,7 @@ impl UiState {
         zero_frac: f32,
         col: COLORREF,
     ) {
+        let p = self.pal();
         let tl = self.s(l_log);
         let tr = self.s(r_log);
         let ty = self.s(y_log);
@@ -3397,8 +4927,8 @@ impl UiState {
                 tr,
                 ty + th / 2 + 1,
                 th,
-                COL_INSET,
-                COL_INSET,
+                p.inset,
+                p.inset,
             );
             fill_rect(
                 dc,
@@ -3406,13 +4936,29 @@ impl UiState {
                 ty - self.s(4),
                 zx + self.s(1).max(1),
                 ty + self.s(5),
-                COL_BORDER,
+                p.border,
             );
             let (fl, fr) = if tx >= zx { (zx, tx) } else { (tx, zx) };
             if fr - fl >= 2 {
                 fill_round_rect(dc, fl, ty - th / 2, fr, ty + th / 2 + 1, th, col, col);
             }
-            fill_circle(dc, tx - thumb_r, ty - thumb_r, thumb_r * 2, COL_BRIGHT);
+            if self.cfg.ui_theme.uses_analog_vu() || self.cfg.ui_theme == UiTheme::FieldOled {
+                // Industrial rectangular fader cap
+                let cw = self.s(5).max(4);
+                let ch = self.s(7).max(6);
+                fill_round_rect(
+                    dc,
+                    tx - cw,
+                    ty - ch,
+                    tx + cw,
+                    ty + ch,
+                    self.s(2),
+                    p.bright,
+                    p.inset,
+                );
+            } else {
+                fill_circle(dc, tx - thumb_r, ty - thumb_r, thumb_r * 2, p.bright);
+            }
         }
     }
 
@@ -3427,13 +4973,14 @@ impl UiState {
         peak_hold: f32,
         base_col: COLORREF,
     ) {
-        unsafe { fill_round_rect(dc, x, y, x + w, y + h, h, COL_INSET, COL_INSET) };
+        let p = self.pal();
+        unsafe { fill_round_rect(dc, x, y, x + w, y + h, h, p.inset, p.inset) };
         let fill_w = ((w as f32) * level.clamp(0.0, 1.0)) as i32;
         if fill_w >= 2 {
             let col = if level > 0.92 {
-                COL_ROSE
+                p.rose
             } else if level > 0.74 {
-                COL_GOLD
+                p.gold
             } else {
                 base_col
             };
@@ -3441,19 +4988,16 @@ impl UiState {
         }
         if peak_hold > 0.03 && w >= 60 {
             let px = x + (((w - 2) as f32) * peak_hold.clamp(0.0, 1.0)) as i32;
-            let pcol = if peak_hold > 0.92 {
-                COL_ROSE
-            } else {
-                COL_BRIGHT
-            };
+            let pcol = if peak_hold > 0.92 { p.rose } else { p.bright };
             unsafe { fill_rect(dc, px, y, px + self.s(2).max(2), y + h, pcol) };
         }
     }
 
     unsafe fn paint_switch(&self, dc: HDC, x: i32, y: i32, on: bool) {
+        let p = self.pal();
         let sw = self.s(36);
         let sh = self.s(20);
-        let track = if on { COL_LIME } else { COL_TRACK_OFF };
+        let track = if on { p.lime } else { p.track_off };
         let knob_d = sh - self.s(4).max(4);
         let pad = (sh - knob_d) / 2;
         let knob_x = if on { x + sw - knob_d - pad } else { x + pad };
@@ -3469,6 +5013,16 @@ impl UiState {
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn ui_thread_proc(_param: *mut c_void) -> DWORD {
+    let mut gdiplus_token: usize = 0;
+    let gdiplus_in = GdiplusStartupInput {
+        gdiplus_version: 1,
+        debug_event_callback: core::ptr::null(),
+        suppress_background_thread: FALSE,
+        suppress_external_codecs: FALSE,
+    };
+    let gdiplus_ok =
+        unsafe { GdiplusStartup(&mut gdiplus_token, &gdiplus_in, core::ptr::null_mut()) } == 0;
+
     let hinst = UI_HMODULE.load(Ordering::Acquire) as HINSTANCE;
     let class_w = wide_z(CLASS_NAME);
     let title_w = wide_z("Phoenix Stereo");
@@ -3506,6 +5060,9 @@ unsafe extern "system" fn ui_thread_proc(_param: *mut c_void) -> DWORD {
         )
     };
     if hwnd.is_null() {
+        if gdiplus_ok {
+            unsafe { GdiplusShutdown(gdiplus_token) };
+        }
         UI_RUNNING.store(false, Ordering::Release);
         return 1;
     }
@@ -3521,24 +5078,22 @@ unsafe extern "system" fn ui_thread_proc(_param: *mut c_void) -> DWORD {
             (&corner as *const u32) as *const c_void,
             core::mem::size_of::<u32>() as DWORD,
         );
-        let border = COL_BORDER;
+    }
+    let state = Box::new(unsafe { UiState::new(hwnd) });
+    let init_border = state.pal().border;
+    unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
-            (&border as *const COLORREF) as *const c_void,
+            (&init_border as *const COLORREF) as *const c_void,
             core::mem::size_of::<COLORREF>() as DWORD,
         );
     }
-
-    let state = Box::new(unsafe { UiState::new(hwnd) });
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         let mods = MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
         let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_UI, mods, b'S' as UINT);
-        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_STEREO, mods, b'T' as UINT);
-        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_BOOST, mods, b'B' as UINT);
-        let _ = RegisterHotKey(hwnd, HOTKEY_CYCLE_PROFILE, mods, b'P' as UINT);
         SetTimer(hwnd, TIMER_SYNC, 150, core::ptr::null());
         SetTimer(hwnd, TIMER_TELEMETRY, 400, core::ptr::null());
         (*state_ptr).sync_with_owner(true);
@@ -3554,6 +5109,9 @@ unsafe extern "system" fn ui_thread_proc(_param: *mut c_void) -> DWORD {
 
     unsafe {
         UnregisterClassW(class_w.as_ptr(), hinst);
+        if gdiplus_ok {
+            GdiplusShutdown(gdiplus_token);
+        }
     }
     UI_HWND.store(0, Ordering::Release);
     UI_RUNNING.store(false, Ordering::Release);
@@ -3622,6 +5180,18 @@ unsafe extern "system" fn wnd_proc(
             let lx = state.to_logical(px);
             let ly = state.to_logical(py);
 
+            if state.dragging_rotary {
+                let delta = ((state.rotary_start_y - ly) / 3) as i16;
+                let db = (state.rotary_start_gain + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                if state.cfg.gain_db != db {
+                    state.cfg.gain_db = db;
+                    state.slider_dirty = true;
+                    crate::apply_dsp_live(&state.cfg);
+                    unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                }
+                return 0;
+            }
+
             if let Some(kind) = state.dragging_slider {
                 state.set_slider_from_logical_x(kind, lx, false);
                 return 0;
@@ -3667,6 +5237,16 @@ unsafe extern "system" fn wnd_proc(
             state.hover = zone;
 
             match zone {
+                HitZone::RotaryGain => {
+                    if msg == WM_LBUTTONDBLCLK {
+                        state.reset_slider(SliderKind::Gain);
+                    } else {
+                        state.dragging_rotary = true;
+                        state.rotary_start_y = ly;
+                        state.rotary_start_gain = state.cfg.gain_db;
+                        unsafe { SetCapture(hwnd) };
+                    }
+                }
                 HitZone::Slider(kind) => {
                     if msg == WM_LBUTTONDBLCLK {
                         state.reset_slider(kind);
@@ -3691,6 +5271,15 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP => {
+            if state.dragging_rotary {
+                state.dragging_rotary = false;
+                unsafe { ReleaseCapture() };
+                if state.slider_dirty {
+                    state.commit_config();
+                }
+                unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                return 0;
+            }
             if state.dragging_slider.is_some() {
                 state.dragging_slider = None;
                 unsafe { ReleaseCapture() };
@@ -3743,7 +5332,12 @@ unsafe extern "system" fn wnd_proc(
                 let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
                 let dir: i16 = if wheel_delta > 0 { 1 } else { -1 };
 
-                if state.tab == Tab::Main && in_rect(lx, ly, 12, 270, 308, 364) {
+                let gain_wheel_hit = if state.cfg.ui_theme.uses_rotary() {
+                    in_rect(lx, ly, 12, 220, 308, 348)
+                } else {
+                    in_rect(lx, ly, 12, 284, 308, 394)
+                };
+                if state.tab == Tab::Main && gain_wheel_hit {
                     let step = if (wparam & MK_SHIFT) != 0 { 3 } else { 1 };
                     state.adjust_gain_by(dir * step);
                 } else if state.tab == Tab::Dsp {
@@ -3785,7 +5379,10 @@ unsafe extern "system" fn wnd_proc(
                 let lx = state.to_logical(px);
                 let ly = state.to_logical(py);
                 let hit = state.hit_test(lx, ly);
-                if matches!(hit, HitZone::BitratePreset(_)) {
+                if hit == HitZone::HeaderThemeCycle {
+                    let prev = state.cfg.ui_theme.prev();
+                    unsafe { state.apply_theme(prev) };
+                } else if matches!(hit, HitZone::BitratePreset(_)) {
                     state.cfg.bitrate_kbps = match state.cfg.bitrate_kbps {
                         0 => 64,
                         1..=79 => 96,
@@ -3835,9 +5432,6 @@ unsafe extern "system" fn wnd_proc(
                 KillTimer(hwnd, TIMER_SYNC);
                 KillTimer(hwnd, TIMER_TELEMETRY);
                 UnregisterHotKey(hwnd, HOTKEY_TOGGLE_UI);
-                UnregisterHotKey(hwnd, HOTKEY_TOGGLE_STEREO);
-                UnregisterHotKey(hwnd, HOTKEY_TOGGLE_BOOST);
-                UnregisterHotKey(hwnd, HOTKEY_CYCLE_PROFILE);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let mut boxed = Box::from_raw(ptr);
                 boxed.backbuf.destroy();
@@ -4010,6 +5604,26 @@ unsafe fn stroke_rect(dc: HDC, l: i32, t: i32, r: i32, b: i32, color: COLORREF) 
     }
 }
 
+#[inline]
+const fn colorref_to_argb(c: COLORREF, alpha: u8) -> u32 {
+    let r = c & 0xFF;
+    let g = (c >> 8) & 0xFF;
+    let b = (c >> 16) & 0xFF;
+    ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
+}
+
+unsafe fn with_gp_graphics<F: FnOnce(GpGraphics)>(dc: HDC, f: F) {
+    let mut g: GpGraphics = core::ptr::null_mut();
+    if unsafe { GdipCreateFromHDC(dc, &mut g) } == 0 && !g.is_null() {
+        unsafe {
+            GdipSetSmoothingMode(g, GP_SMOOTHING_ANTIALIAS);
+            GdipSetPixelOffsetMode(g, GP_PIXEL_OFFSET_HALF);
+            f(g);
+            GdipDeleteGraphics(g);
+        }
+    }
+}
+
 unsafe fn fill_round_rect(
     dc: HDC,
     l: i32,
@@ -4020,26 +5634,228 @@ unsafe fn fill_round_rect(
     fill: COLORREF,
     border: COLORREF,
 ) {
+    let w = (r - l) as f32;
+    let h = (b - t) as f32;
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let rad = (radius as f32).clamp(0.0, (w * 0.5).min(h * 0.5));
+    let d = rad * 2.0;
+    let x = l as f32;
+    let y = t as f32;
+
+    if d < 1.5 {
+        unsafe {
+            fill_rect(dc, l, t, r, b, fill);
+            if border != fill {
+                stroke_rect(dc, l, t, r - 1, b - 1, border);
+            }
+        }
+        return;
+    }
+
     unsafe {
-        let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-        let old_pen = SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, fill);
-        SetDCPenColor(dc, border);
-        RoundRect(dc, l, t, r, b, radius, radius);
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
+        with_gp_graphics(dc, |g| {
+            let mut path: GpPath = core::ptr::null_mut();
+            if GdipCreatePath(GP_FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
+                return;
+            }
+            let _ = GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+            let _ = GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+            let _ = GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            let _ = GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            let _ = GdipClosePathFigure(path);
+
+            let mut brush: GpBrush = core::ptr::null_mut();
+            if GdipCreateSolidFill(colorref_to_argb(fill, 255), &mut brush) == 0 && !brush.is_null() {
+                let _ = GdipFillPath(g, brush, path);
+                let _ = GdipDeleteBrush(brush);
+            }
+            if border != fill {
+                let mut pen: GpPen = core::ptr::null_mut();
+                if GdipCreatePen1(colorref_to_argb(border, 255), 1.0, GP_UNIT_PIXEL, &mut pen) == 0
+                    && !pen.is_null()
+                {
+                    let _ = GdipDrawPath(g, pen, path);
+                    let _ = GdipDeletePen(pen);
+                }
+            }
+            let _ = GdipDeletePath(path);
+        });
     }
 }
 
 unsafe fn fill_circle(dc: HDC, x: i32, y: i32, d: i32, color: COLORREF) {
-    unsafe {
-        let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        SetDCBrushColor(dc, color);
-        Ellipse(dc, x, y, x + d + 1, y + d + 1);
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
+    if d <= 0 {
+        return;
     }
+    unsafe {
+        with_gp_graphics(dc, |g| {
+            let mut brush: GpBrush = core::ptr::null_mut();
+            if GdipCreateSolidFill(colorref_to_argb(color, 255), &mut brush) == 0 && !brush.is_null() {
+                let _ = GdipFillEllipse(g, brush, x as f32, y as f32, d as f32, d as f32);
+                let _ = GdipDeleteBrush(brush);
+            }
+        });
+    }
+}
+
+unsafe fn fill_circle_alpha(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: COLORREF,
+    alpha: u8,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        with_gp_graphics(dc, |g| {
+            let mut brush: GpBrush = core::ptr::null_mut();
+            if GdipCreateSolidFill(colorref_to_argb(color, alpha), &mut brush) == 0 && !brush.is_null()
+            {
+                let _ = GdipFillEllipse(g, brush, x as f32, y as f32, w as f32, h as f32);
+                let _ = GdipDeleteBrush(brush);
+            }
+        });
+    }
+}
+
+unsafe fn fill_circle_stroke(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    d: i32,
+    fill: COLORREF,
+    border: COLORREF,
+) {
+    if d <= 0 {
+        return;
+    }
+    unsafe {
+        with_gp_graphics(dc, |g| {
+            let mut brush: GpBrush = core::ptr::null_mut();
+            if GdipCreateSolidFill(colorref_to_argb(fill, 255), &mut brush) == 0 && !brush.is_null() {
+                let _ = GdipFillEllipse(g, brush, x as f32, y as f32, d as f32, d as f32);
+                let _ = GdipDeleteBrush(brush);
+            }
+            if border != fill {
+                let mut pen: GpPen = core::ptr::null_mut();
+                if GdipCreatePen1(colorref_to_argb(border, 255), 1.25, GP_UNIT_PIXEL, &mut pen) == 0
+                    && !pen.is_null()
+                {
+                    let _ = GdipDrawEllipse(g, pen, x as f32, y as f32, d as f32, d as f32);
+                    let _ = GdipDeletePen(pen);
+                }
+            }
+        });
+    }
+}
+
+unsafe fn draw_line_alpha_f(
+    dc: HDC,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    width: f32,
+    color: COLORREF,
+    alpha: u8,
+) {
+    unsafe {
+        with_gp_graphics(dc, |g| {
+            let mut pen: GpPen = core::ptr::null_mut();
+            if GdipCreatePen1(
+                colorref_to_argb(color, alpha),
+                width.max(1.0),
+                GP_UNIT_PIXEL,
+                &mut pen,
+            ) == 0
+                && !pen.is_null()
+            {
+                let _ = GdipSetPenStartCap(pen, GP_LINE_CAP_ROUND);
+                let _ = GdipSetPenEndCap(pen, GP_LINE_CAP_ROUND);
+                let _ = GdipDrawLine(g, pen, x1 as f32, y1 as f32, x2 as f32, y2 as f32);
+                let _ = GdipDeletePen(pen);
+            }
+        });
+    }
+}
+
+unsafe fn draw_line(
+    dc: HDC,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    width: i32,
+    color: COLORREF,
+) {
+    unsafe { draw_line_alpha_f(dc, x1, y1, x2, y2, (width.max(1)) as f32, color, 255) };
+}
+
+unsafe fn draw_arc_alpha(
+    dc: HDC,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    start_deg: f32,
+    end_deg: f32,
+    width: i32,
+    color: COLORREF,
+    alpha: u8,
+) {
+    if r <= 0 {
+        return;
+    }
+    let sweep = end_deg - start_deg;
+    if sweep.abs() < 0.1 {
+        return;
+    }
+    unsafe {
+        with_gp_graphics(dc, |g| {
+            let mut pen: GpPen = core::ptr::null_mut();
+            if GdipCreatePen1(
+                colorref_to_argb(color, alpha),
+                (width.max(1)) as f32,
+                GP_UNIT_PIXEL,
+                &mut pen,
+            ) == 0
+                && !pen.is_null()
+            {
+                let _ = GdipSetPenStartCap(pen, GP_LINE_CAP_ROUND);
+                let _ = GdipSetPenEndCap(pen, GP_LINE_CAP_ROUND);
+                let d = (r * 2) as f32;
+                let _ = GdipDrawArc(
+                    g,
+                    pen,
+                    (cx - r) as f32,
+                    (cy - r) as f32,
+                    d,
+                    d,
+                    start_deg - 90.0,
+                    sweep,
+                );
+                let _ = GdipDeletePen(pen);
+            }
+        });
+    }
+}
+
+unsafe fn draw_arc_polyline(
+    dc: HDC,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    start_deg: f32,
+    end_deg: f32,
+    width: i32,
+    color: COLORREF,
+) {
+    unsafe { draw_arc_alpha(dc, cx, cy, r, start_deg, end_deg, width, color, 255) };
 }
 
 unsafe fn draw_text(

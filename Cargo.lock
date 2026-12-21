@@ -4,22 +4,22 @@ version = 4
 
 [[package]]
 name = "phoenix-stereo"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "phoenix-stereo-shared",
 ]
 
 [[package]]
 name = "phoenix-stereo-hook"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "phoenix-stereo-shared",
 ]
 
 [[package]]
 name = "phoenix-stereo-setup"
-version = "1.4.4"
+version = "1.4.5"
 
 [[package]]
 name = "phoenix-stereo-shared"
-version = "1.4.4"
+version = "1.4.5"

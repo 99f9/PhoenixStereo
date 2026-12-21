@@ -2,7 +2,7 @@
 
 # Phoenix Stereo
 
-**True 510 kbps stereo mic audio, a dB volume booster, and a Tokyo Night overlay for Discord Project Phoenix.**
+**True 510 kbps stereo mic audio, a dB volume booster, and a multi-theme native overlay for Discord Project Phoenix.**
 
 [![Platform](https://img.shields.io/badge/Windows-x64-1f2233?style=flat-square&logo=windows&logoColor=7aa2f7)](#)
 [![Discord Phoenix](https://img.shields.io/badge/Discord%20Phoenix-2.0%20%2B%20Beta-1f2233?style=flat-square&colorA=1f2233&colorB=7aa2f7)](#)
@@ -20,8 +20,8 @@ Discord Project Phoenix (and Discord Electron) downmixes microphone capture to m
 - **True 2-channel stereo up to 510 kbps (live bitrate)** — configurable mid-call (`Auto` follows Discord's channel slider, or `64–510 kbps`, default `320 kbps` to avoid 510k MTU/jitter cutouts) with CBR / Constrained VBR, CELT-only, 20 kHz fullband, music signal, complexity 8 (toggleable to 10), 24-bit input, and DTX off.
 - **True Stereo Self-Mic Test & Voice Messages** — upgrades Settings -> Mic Test loopback and Voice Message Ogg/Opus recordings (`64–510 kbps`, right-click in Codec tab) to true 48 kHz 2-channel stereo with isolated DSP.
 - **Real-time DSP suite** — built-in dB booster (`-12` to `+30 dB`), Soft Limiter / Hard Clip overdrive, Stereo Width (`0–200%`), Balance, Swap L/R, Haas mono-to-stereo widener, 3-Band EQ, 80 Hz HPF, Noise Gate, and 3:1 Voice Compressor.
-- **Tokyo Night 3-tab overlay** — `Main` / `DSP` / `Codec` tabs, 4 named profiles (`Clean`, `Vocal`, `Music`, `Boost`), live L/R peak meters, live bitrate & L/R phase correlation meter, and automatic Windows WASAPI mono/44.1 kHz warning (1-click opens `mmsys.cpl`).
-- **Global hotkeys & 1-click auto-update** — works in-game (`Alt+Shift+S/T/B/P`), auto-starts silently with Windows, and downloads/installs [GitHub releases](https://github.com/99f9/PhoenixStereo/releases) directly from the overlay.
+- **Multi-theme 3-tab overlay** — switch live between 5 designs (`Discord Mana` default, `Field OLED`, `Analog VU Rack`, `DAC OLED`, and `VU Rack Rotary` with interactive rotary gain knob), `Main` / `DSP` / `Codec` tabs, 4 profiles (`Clean`, `Vocal`, `Music`, `Boost`), live L/R meters, bitrate & phase correlation, and automatic Windows WASAPI mono/44.1 kHz warning.
+- **Global hotkey & 1-click auto-update** — works in-game (`Alt+Shift+S` to show/hide), auto-starts silently with Windows, and downloads/installs [GitHub releases](https://github.com/99f9/PhoenixStereo/releases) directly from the overlay.
 
 > **Tested on:** **Official Discord Phoenix 2.0** (`2.0.35785.0` Stable & `2.0.35742.0` Canary, Windows x64 — Stable / PTB / Canary supported) and **Legacy Beta `0.1.0.2208`** (alongside **[sunbird.tools](https://sunbird.tools)**). Hooks resolve structurally in `discord_media_core.dll` (or `Discord.exe` on legacy builds), so newer builds can be checked anytime with `phoenix-stereo.exe --verify`.
 
@@ -64,12 +64,10 @@ Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the b
 |---|---|
 | **Tabs (`Main` / `DSP` / `Codec`)** | Switch between Profiles & Boost, Spatial/EQ/Gate DSP, and Opus/Setup tools |
 | **Profiles (`Clean` / `Vocal` / `Music` / `Boost`)** | 1-click DSP presets |
-| **Sliders (drag / wheel / double-click)** | Adjust Gain, Width, Balance, and 3-Band EQ live; double-click resets |
+| **UI Theme (`Main` / `◐` header button)** | Switch live between `Mana`, `OLED`, `VU`, `DAC`, and `VU+Rot` (persisted in `phoenix_stereo.ini`) |
+| **Sliders / Rotary knob (drag / wheel / double-click)** | Adjust Gain, Width, Balance, and 3-Band EQ live; double-click resets |
 | **Win Mic status strip** | Warns if Windows mic is Mono or not 48 kHz; click to open Sound Settings |
 | **`Alt + Shift + S`** | Show or hide the overlay anytime |
-| **`Alt + Shift + T`** | Toggle Stereo ON / OFF |
-| **`Alt + Shift + B`** | Toggle Gain Boost (`0 dB` ↔ saved boost) |
-| **`Alt + Shift + P`** | Cycle audio profile (`Clean` → `Vocal` → `Music` → `Boost`) |
 | **Right-click pill** or **`×`** | Hide the overlay |
 
 ---

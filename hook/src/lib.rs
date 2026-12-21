@@ -1944,7 +1944,7 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     wasapi::trigger_probe_async();
     if cfg.ui_enabled {
         ui::start_ui_thread(hmod);
-        log_line("Overlay UI active (Alt+Shift+S hide/show · Alt+Shift+T stereo · Alt+Shift+B boost · Alt+Shift+P profile).");
+        log_line("Overlay UI active (Alt+Shift+S hide/show).");
     }
 
     trigger_update_check_async();
