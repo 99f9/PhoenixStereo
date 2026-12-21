@@ -62,9 +62,9 @@ Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the b
 
 | Control | What it does |
 |---|---|
-| **Tabs (`Main` / `DSP` / `Codec`)** | Switch between Profiles & Boost, Spatial/EQ/Gate DSP, and Opus/Setup tools |
+| **Tabs (`Main` / `DSP` / `Codec` / `Theme`)** | Switch between Profiles & Boost, Spatial/EQ/Gate DSP, Opus/Setup tools, and UI Themes |
 | **Profiles (`Clean` / `Vocal` / `Music` / `Boost`)** | 1-click DSP presets |
-| **UI Theme (`Main` / `◐` header button)** | Switch live between `Mana`, `OLED`, `VU`, `DAC`, and `VU+Rot` (persisted in `phoenix_stereo.ini`) |
+| **UI Theme (`Theme` tab / `◐` header button)** | Switch live between `Discord Mana`, `Field OLED`, `Analog VU Rack`, `DAC OLED`, and `VU Rack Rotary` (saved in `phoenix_stereo.ini`) |
 | **Sliders / Rotary knob (drag / wheel / double-click)** | Adjust Gain, Width, Balance, and 3-Band EQ live; double-click resets |
 | **Win Mic status strip** | Warns if Windows mic is Mono or not 48 kHz; click to open Sound Settings |
 | **`Alt + Shift + S`** | Show or hide the overlay anytime |
@@ -75,6 +75,8 @@ Once Discord Phoenix is open, a small pill (`STEREO · 510k`) appears near the b
 ## Troubleshooting
 
 - **Overlay says `DUAL-MONO`** — your mic or Windows input device is running in 1-channel mono. Switch it to 2-channel 48000 Hz in Windows Sound Settings (or route through VoiceMeeter / GoXLR / a stereo interface) and rejoin the call.
+- **Lag, packet loss, or audio cutouts at `510 kbps`** — running `510 kbps` for extended periods with loud audio can cause packet loss or lag on Discord's voice transport. Switch to **`320 kbps`** (or `Auto`) to avoid this.
+- **Account logout / email re-verification prompt** — some users have reported being logged out of Discord and asked to re-verify their email address. We do not currently know whether this is caused by Phoenix Stereo, but we are actively investigating it.
 - **Don't see the overlay?** — press `Alt + Shift + S`, or re-run `PhoenixStereoSetup.exe` to check that the watcher is active and your Discord build is targeted.
 - **Need logs?** — check `%LocalAppData%\PhoenixStereo\phoenix_stereo.log`, or run with `--console --verbose`.
 
