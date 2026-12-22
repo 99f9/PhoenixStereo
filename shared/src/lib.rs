@@ -36,7 +36,11 @@ fn insn_len_no_rip(code: &[u8]) -> Option<usize> {
     let mut i = 0usize;
 
     // Legacy prefixes
+    let mut has_66 = false;
     while i < code.len() && matches!(code[i], 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x3E) {
+        if code[i] == 0x66 {
+            has_66 = true;
+        }
         i += 1;
         if i > 4 {
             return None;
@@ -61,15 +65,24 @@ fn insn_len_no_rip(code: &[u8]) -> Option<usize> {
     i += 1;
 
     match op {
-        // push/pop reg, nop, ret
-        0x50..=0x5F | 0x90 | 0xC3 => Some(i),
+        // push/pop reg, nop (never steal `ret` 0xC3 to avoid overrunning tiny functions)
+        0x50..=0x5F | 0x90 => Some(i),
         // push imm8 / mov r8, imm8
         0x6A | 0xB0..=0xB7 => (i + 1 <= code.len()).then_some(i + 1),
-        // push imm32
-        0x68 => (i + 4 <= code.len()).then_some(i + 4),
-        // mov reg, imm32 / movabs reg, imm64
+        // push imm32 (imm16 with 0x66)
+        0x68 => {
+            let imm = if has_66 { 2 } else { 4 };
+            (i + imm <= code.len()).then_some(i + imm)
+        }
+        // mov reg, imm32 / mov reg16, imm16 / movabs reg, imm64
         0xB8..=0xBF => {
-            let imm = if rex_w { 8 } else { 4 };
+            let imm = if rex_w {
+                8
+            } else if has_66 {
+                2
+            } else {
+                4
+            };
             (i + imm <= code.len()).then_some(i + imm)
         }
         // Two-byte opcode 0F xx
@@ -89,8 +102,11 @@ fn insn_len_no_rip(code: &[u8]) -> Option<usize> {
         }
         // ALU r/m, imm8 / mov r/m8, imm8
         0x83 | 0xC6 => modrm_len_no_rip(code, i).and_then(|n| (n + 1 <= code.len()).then_some(n + 1)),
-        // ALU r/m, imm32 / mov r/m, imm32
-        0x81 | 0xC7 => modrm_len_no_rip(code, i).and_then(|n| (n + 4 <= code.len()).then_some(n + 4)),
+        // ALU r/m, imm32 / mov r/m, imm32 (imm16 when 0x66 without REX.W)
+        0x81 | 0xC7 => {
+            let imm = if has_66 && !rex_w { 2 } else { 4 };
+            modrm_len_no_rip(code, i).and_then(|n| (n + imm <= code.len()).then_some(n + imm))
+        }
         // mov / lea / add / sub / xor / cmp / test / and / or with ModR/M
         0x00..=0x03
         | 0x08..=0x0B
@@ -221,6 +237,12 @@ pub struct ResolvedStereo {
     pub tap_consumer_ch_off: usize,
     /// Auto-extracted `OggOpusHeaderConfig::channels` (`u8`) offset (`+0x36` on Phoenix 2.0).
     pub ogg_header_ch_off: usize,
+    /// Auto-extracted `CodecSelection::stereo_send` (`bool`) offset (`+0x58`).
+    pub selection_stereo_off: usize,
+    /// Auto-extracted `opus::Encoder` raw `OpusEncoder*` pointer offset (`+0x28` on Phoenix 2.0).
+    pub raw_opus_st_off: usize,
+    /// Auto-extracted `opus::Encoder` channel enum (`0=Mono, 1=Stereo`) offset (`+0x32` on Phoenix 2.0).
+    pub raw_opus_ch_off: usize,
 }
 
 impl ResolvedStereo {
@@ -375,6 +397,8 @@ pub fn resolve_stereo_hooks_with_pdata(
 
     // 2. opus_encoder_create & 3. opus_encoder_ctl traced structurally from OpusEncoder::new
     let mut raw_opus_encoder_new = None;
+    let mut raw_opus_st_off = 0x28usize;
+    let mut raw_opus_ch_off = 0x32usize;
     let mut opus_encoder_create = None;
     let mut opus_encoder_ctl = None;
     if let Some(new_rva) = opus_encoder_new {
@@ -385,6 +409,36 @@ pub fn resolve_stereo_hooks_with_pdata(
                     if find_subslice(cb, &[0x81, 0xF9, 0x80, 0xBB, 0x00, 0x00]).is_some() {
                         raw_opus_encoder_new = Some(wrap_create);
                         opus_encoder_create = Some(cand_create);
+                        // Extract `opus::Encoder::{raw_st, ch_enum}` offsets structurally from `opus::Encoder::new`:
+                        //   `48 89 4x <st_off> C6 4x <st_off+8> FF` (stores raw OpusEncoder* + sentinel byte)
+                        //   `B3 02 88 5x <ch_off>` (stores channel enum tag byte)
+                        if let Some(wb) = text_slice(text, text_rva, wrap_create, 0x100) {
+                            for w in wb.windows(8) {
+                                if w[0] == 0x48
+                                    && w[1] == 0x89
+                                    && (w[2] & 0xF8) == 0x40
+                                    && (0x10..=0x60).contains(&w[3])
+                                    && w[4] == 0xC6
+                                    && w[5] == w[2]
+                                    && w[6] == w[3].wrapping_add(8)
+                                    && w[7] == 0xFF
+                                {
+                                    raw_opus_st_off = w[3] as usize;
+                                    break;
+                                }
+                            }
+                            for w in wb.windows(5) {
+                                if w[0] == 0xB3
+                                    && w[1] == 0x02
+                                    && w[2] == 0x88
+                                    && (w[3] & 0xF8) == 0x58
+                                    && (0x20..=0x60).contains(&w[4])
+                                {
+                                    raw_opus_ch_off = w[4] as usize;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -533,6 +587,30 @@ pub fn resolve_stereo_hooks_with_pdata(
     } else {
         None
     };
+
+    // Extract `CodecSelection::stereo_send` offset dynamically from `Conn::set_codecs`:
+    // `0F B6 [40..47] <off>  88 85 <disp32>  0F 10` (reads `selection.stereo_send` into stack frame).
+    let mut selection_stereo_off = 0x58usize;
+    if let Some(conn_rva) = conn_set_codecs {
+        if let Some(body) = text_slice(text, text_rva, conn_rva, 0x900) {
+            for w in body.windows(12) {
+                if w[0] == 0x0F
+                    && w[1] == 0xB6
+                    && (w[2] & 0xF8) == 0x40
+                    && (0x40..=0x80).contains(&w[3])
+                    && w[4] == 0x88
+                    && w[5] == 0x85
+                    && w[8] == 0x00
+                    && w[9] == 0x00
+                    && w[10] == 0x0F
+                    && w[11] == 0x10
+                {
+                    selection_stereo_off = w[3] as usize;
+                    break;
+                }
+            }
+        }
+    }
 
     // 6. VoiceProcessingStage::configure (`mov rdx, [rdx+0x630]` + `+0x67b` + `+0x67e`)
     let mut vp_hits = Vec::new();
@@ -931,6 +1009,9 @@ pub fn resolve_stereo_hooks_with_pdata(
         tap_ch_off,
         tap_consumer_ch_off,
         ogg_header_ch_off,
+        selection_stereo_off,
+        raw_opus_st_off,
+        raw_opus_ch_off,
     }
 }
 
@@ -998,6 +1079,7 @@ impl AudioProfile {
                 cfg.gain_db = 3;
                 cfg.stereo_width = 115;
                 cfg.balance = 0;
+                cfg.swap_lr = false;
                 cfg.haas_ms = 0;
                 cfg.eq_bass_db = 2;
                 cfg.eq_mid_db = 1;
@@ -1011,6 +1093,7 @@ impl AudioProfile {
                 cfg.gain_db = 0;
                 cfg.stereo_width = 135;
                 cfg.balance = 0;
+                cfg.swap_lr = false;
                 cfg.haas_ms = 0;
                 cfg.eq_bass_db = 3;
                 cfg.eq_mid_db = 0;
@@ -1024,6 +1107,7 @@ impl AudioProfile {
                 cfg.gain_db = 18;
                 cfg.stereo_width = 140;
                 cfg.balance = 0;
+                cfg.swap_lr = false;
                 cfg.haas_ms = 0;
                 cfg.eq_bass_db = 6;
                 cfg.eq_mid_db = 2;
@@ -1043,6 +1127,7 @@ impl AudioProfile {
             if probe.gain_db == cfg.gain_db
                 && probe.stereo_width == cfg.stereo_width
                 && probe.balance == cfg.balance
+                && probe.swap_lr == cfg.swap_lr
                 && probe.haas_ms == cfg.haas_ms
                 && probe.eq_bass_db == cfg.eq_bass_db
                 && probe.eq_mid_db == cfg.eq_mid_db
@@ -1703,6 +1788,8 @@ mod tests {
         let mut prof_cfg = StereoConfig::default();
         AudioProfile::Vocal.apply_to(&mut prof_cfg);
         assert_eq!(AudioProfile::detect(&prof_cfg), Some(AudioProfile::Vocal));
+        prof_cfg.swap_lr = true;
+        assert_eq!(AudioProfile::detect(&prof_cfg), None);
     }
 
     #[test]
@@ -1745,6 +1832,14 @@ mod tests {
             0x01, 0x00, 0x00, 0x90,
         ];
         assert_eq!(calc_stolen_len(&p17), Some(17));
+
+        // `ret` (0xC3) before 14B must be rejected so tiny functions are never overrun
+        let tiny_ret = [0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        assert_eq!(calc_stolen_len(&tiny_ret), None);
+
+        // `66 B8 34 12` = `mov ax, 0x1234` (4 bytes total, not 6) followed by 10x NOP -> 14B exact
+        let p66 = [0x66, 0xB8, 0x34, 0x12, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
+        assert_eq!(calc_stolen_len(&p66), Some(14));
     }
 
     #[test]

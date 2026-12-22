@@ -45,6 +45,9 @@ pub struct HotDspConfig {
     pub hard_clip: bool,
 }
 
+/// Sentinel bit indicating `HOT_DSP` has been initialized (prevents collision with valid all-zero settings).
+const HOT_DSP_INIT_BIT: u64 = 1u64 << 63;
+
 static HOT_DSP: AtomicU64 = AtomicU64::new(0);
 
 impl HotDspConfig {
@@ -57,7 +60,8 @@ impl HotDspConfig {
         let treb = ((cfg.eq_treble_db.clamp(MIN_EQ_DB, MAX_EQ_DB) + 12) as u64) & 0x1F;
         let gate = ((cfg.gate_db.clamp(GATE_OFF_DB, -15) - GATE_OFF_DB) as u64) & 0x7F;
 
-        let mut bits = w
+        let mut bits = HOT_DSP_INIT_BIT
+            | w
             | (bal << 9)
             | (haas << 18)
             | (bass << 23)
@@ -86,7 +90,7 @@ impl HotDspConfig {
     #[inline]
     pub fn load() -> Self {
         let bits = HOT_DSP.load(Ordering::Relaxed);
-        if bits == 0 {
+        if (bits & HOT_DSP_INIT_BIT) == 0 && bits == 0 {
             return Self::default_passthrough();
         }
         Self::unpack(bits)
@@ -282,13 +286,24 @@ impl StereoBiquad {
 
     #[inline]
     fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let yl = self.c.b0 * l + self.z1_l;
+        let mut yl = self.c.b0 * l + self.z1_l;
         self.z1_l = self.c.b1 * l - self.c.a1 * yl + self.z2_l;
         self.z2_l = self.c.b2 * l - self.c.a2 * yl;
 
-        let yr = self.c.b0 * r + self.z1_r;
+        let mut yr = self.c.b0 * r + self.z1_r;
         self.z1_r = self.c.b1 * r - self.c.a1 * yr + self.z2_r;
         self.z2_r = self.c.b2 * r - self.c.a2 * yr;
+
+        if !yl.is_finite() || !self.z1_l.is_finite() || !self.z2_l.is_finite() {
+            yl = 0.0;
+            self.z1_l = 0.0;
+            self.z2_l = 0.0;
+        }
+        if !yr.is_finite() || !self.z1_r.is_finite() || !self.z2_r.is_finite() {
+            yr = 0.0;
+            self.z1_r = 0.0;
+            self.z2_r = 0.0;
+        }
 
         (yl, yr)
     }
@@ -436,8 +451,10 @@ impl DspState {
         let mut gate_closed_samples = 0usize;
 
         for i in 0..frames {
-            let mut l = src[i * 2];
-            let mut r = src[i * 2 + 1];
+            let raw_l = src[i * 2];
+            let raw_r = src[i * 2 + 1];
+            let mut l = if raw_l.is_finite() { raw_l } else { 0.0 };
+            let mut r = if raw_r.is_finite() { raw_r } else { 0.0 };
 
             // 1. High-Pass Filter (80 Hz)
             if use_hpf {
@@ -511,6 +528,9 @@ impl DspState {
             // 6. Smooth Stereo-Linked 3:1 Voice Compressor
             if dsp.compressor {
                 let peak = l.abs().max(r.abs());
+                if !self.comp_env.is_finite() {
+                    self.comp_env = 0.0;
+                }
                 let coeff = if peak > self.comp_env {
                     COMP_ATTACK
                 } else {
@@ -533,11 +553,15 @@ impl DspState {
             r *= g;
 
             if dsp.hard_clip {
-                if l.abs() > 1.0 {
+                if !l.is_finite() {
+                    l = 0.0;
+                } else if l.abs() > 1.0 {
                     l = l.clamp(-1.0, 1.0);
                     clipped = true;
                 }
-                if r.abs() > 1.0 {
+                if !r.is_finite() {
+                    r = 0.0;
+                } else if r.abs() > 1.0 {
                     r = r.clamp(-1.0, 1.0);
                     clipped = true;
                 }
@@ -564,6 +588,9 @@ impl DspState {
 
 #[inline]
 pub fn soft_limit(v: f32) -> (f32, bool) {
+    if !v.is_finite() {
+        return (0.0, false);
+    }
     let a = v.abs();
     if a <= 0.985 {
         (v, false)
@@ -682,5 +709,38 @@ mod tests {
         let stereo = [0.5f32, 0.0, 0.0, 0.5, -0.5, 0.0, 0.0, -0.5];
         let (_, _, _, c_st) = stereo_metrics_full(&stereo);
         assert!(c_st.abs() < 0.05);
+    }
+
+    #[test]
+    fn nan_samples_do_not_poison_dsp_and_all_min_config_packs_nonzero() {
+        let mut cfg = StereoConfig::default();
+        cfg.stereo_width = 0;
+        cfg.balance = -100;
+        cfg.haas_ms = 0;
+        cfg.eq_bass_db = MIN_EQ_DB;
+        cfg.eq_mid_db = MIN_EQ_DB;
+        cfg.eq_treble_db = MIN_EQ_DB;
+        cfg.gate_db = GATE_OFF_DB;
+        cfg.swap_lr = false;
+        cfg.hpf_enabled = false;
+        cfg.compressor = false;
+        cfg.hard_clip = false;
+        let packed = HotDspConfig::pack(&cfg);
+        assert_ne!(packed, 0);
+        let unpacked = HotDspConfig::unpack(packed);
+        assert_eq!(unpacked.stereo_width, 0);
+        assert_eq!(unpacked.balance, -100);
+        assert_eq!(unpacked.eq_bass_db, MIN_EQ_DB);
+
+        let mut state = DspState::new();
+        let mut dsp = HotDspConfig::default_passthrough();
+        dsp.hpf_enabled = true;
+        dsp.eq_bass_db = 6;
+        dsp.compressor = true;
+        let bad_src = [f32::NAN, f32::INFINITY, 0.3, -0.3, 0.25, -0.25, 0.2, -0.2];
+        let mut dst = [0.0f32; 8];
+        state.process_frame(&bad_src, &mut dst, 4, &dsp, 1.0, 1.0);
+        assert!(dst.iter().all(|s| s.is_finite()));
+        assert!(dst[2].abs() > 0.05 && dst[3].abs() > 0.05);
     }
 }

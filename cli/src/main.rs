@@ -736,7 +736,19 @@ fn find_phoenix_targets(args: &Args, filter: &ChannelFilter) -> Vec<TargetProces
 }
 
 fn is_module_loaded(pid: u32, module_name: &str) -> bool {
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    const ERROR_BAD_LENGTH: DWORD = 24;
+    let mut snap = INVALID_HANDLE_VALUE;
+    for _ in 0..8 {
+        snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            break;
+        }
+        if unsafe { GetLastError() } == ERROR_BAD_LENGTH {
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        return false;
+    }
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
         return false;
     }
@@ -870,7 +882,9 @@ fn load_dll_into_pid(pid: u32, dll_path: &Path) -> Result<(), String> {
     if wait != WAIT_OBJECT_0 {
         return Err(format!("LoadLibraryW remote thread timed out (wait={wait})"));
     }
-    if exit_code == 0 {
+    // GetExitCodeThread returns only the low 32 bits of the 64-bit HMODULE returned by
+    // LoadLibraryW; verify via module list before treating exit_code == 0 as a failure.
+    if exit_code == 0 && !is_module_loaded(pid, HOOK_DLL_NAME) {
         return Err("LoadLibraryW returned NULL in target process".to_string());
     }
     Ok(())
@@ -1200,9 +1214,17 @@ fn main() {
             } else if args.all_channels {
                 cmd.arg("--all-channels");
             }
+            if args.oop_only {
+                cmd.arg("--oop-only");
+            } else if args.in_process_only {
+                cmd.arg("--in-process-only");
+            }
             if cli_output {
                 cmd.arg("--console");
             } else {
+                if args.silent_mode {
+                    cmd.arg("--silent");
+                }
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
             let _ = cmd.spawn();

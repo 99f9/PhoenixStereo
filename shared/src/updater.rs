@@ -47,6 +47,10 @@ pub struct UpdateInfo {
     pub importance: UpdateImportance,
     /// Direct `.zip` asset download URL for 1-click in-app auto-update.
     pub zip_download_url: Option<String>,
+    /// Direct `phoenix-stereo.exe` asset download URL (when release publishes standalone binaries).
+    pub exe_download_url: Option<String>,
+    /// Direct `phoenix_stereo_hook.dll` asset download URL (when release publishes standalone binaries).
+    pub dll_download_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,21 +227,50 @@ pub fn extract_zip_asset_url(json: &str) -> Option<String> {
     None
 }
 
-/// Parses `(tag_name, html_url, optional_bracketed_message, importance, zip_download_url)` from a GitHub `/releases/latest` JSON response.
-pub fn parse_github_release_json(
-    json: &str,
-) -> Option<(
-    String,
-    String,
-    Option<String>,
-    UpdateImportance,
-    Option<String>,
-)> {
+/// Extracts direct standalone `phoenix-stereo.exe` and `phoenix_stereo_hook.dll` asset URLs
+/// from a GitHub release JSON response (for releases that publish binaries without a `.zip`).
+pub fn extract_direct_asset_urls(json: &str) -> (Option<String>, Option<String>) {
+    let needle = "\"browser_download_url\"";
+    let mut from = 0usize;
+    let mut exe_url = None;
+    let mut dll_url = None;
+    while let Some(rel) = json[from..].find(needle) {
+        let after = from + rel + needle.len();
+        if let Some(url) = extract_json_string(&json[from + rel..], "browser_download_url") {
+            if url.starts_with("https://") {
+                let lower = url.to_ascii_lowercase();
+                if exe_url.is_none() && lower.ends_with("/phoenix-stereo.exe") {
+                    exe_url = Some(url);
+                } else if dll_url.is_none() && lower.ends_with("/phoenix_stereo_hook.dll") {
+                    dll_url = Some(url);
+                }
+            }
+        }
+        from = after;
+    }
+    (exe_url, dll_url)
+}
+
+/// Parsed metadata and asset URLs from a GitHub `/releases/latest` JSON response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedGitHubRelease {
+    pub tag: String,
+    pub html_url: String,
+    pub message: Option<String>,
+    pub importance: UpdateImportance,
+    pub zip_url: Option<String>,
+    pub exe_url: Option<String>,
+    pub dll_url: Option<String>,
+}
+
+/// Parses tag, release URL, optional `[message]`, `{importance}`, and asset download URLs
+/// from a GitHub `/releases/latest` JSON response.
+pub fn parse_github_release_json(json: &str) -> Option<ParsedGitHubRelease> {
     let tag = extract_json_string(json, "tag_name")?;
     if tag.trim().is_empty() {
         return None;
     }
-    let url = extract_json_string(json, "html_url")
+    let html_url = extract_json_string(json, "html_url")
         .filter(|u| u.starts_with("https://github.com/"))
         .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
     let body = extract_json_string(json, "body");
@@ -247,7 +280,16 @@ pub fn parse_github_release_json(
         .map(extract_release_importance)
         .unwrap_or(UpdateImportance::Recommended);
     let zip_url = extract_zip_asset_url(json);
-    Some((tag, url, message, importance, zip_url))
+    let (exe_url, dll_url) = extract_direct_asset_urls(json);
+    Some(ParsedGitHubRelease {
+        tag,
+        html_url,
+        message,
+        importance,
+        zip_url,
+        exe_url,
+        dll_url,
+    })
 }
 
 /// Extracts the release tag from a `https://github.com/<owner>/<repo>/releases/tag/<TAG>` URL.
@@ -568,58 +610,78 @@ pub fn check_for_update_against(current: &str) -> UpdateCheckResult {
     let api_path = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
     let headers = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
 
-    let (tag, url, message, importance, zip_download_url) =
-        match https_get("api.github.com", &api_path, Some(headers), true, true) {
-            Ok(resp) if resp.status == 200 => match parse_github_release_json(&resp.body) {
-                Some(five) => five,
-                None => return UpdateCheckResult::Error("unexpected GitHub release JSON".to_string()),
-            },
-            Ok(resp) if resp.status == 404 => return UpdateCheckResult::NoReleaseYet,
-            Ok(_) | Err(_) => {
-                // Fallback: check github.com /releases/latest 302 redirect (no API rate limits)
-                let web_path = format!("/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
-                match https_get("github.com", &web_path, None, false, false) {
-                    Ok(resp) if (300..400).contains(&resp.status) => {
-                        if let Some(loc) = resp.location {
-                            if let Some(tag) = parse_tag_from_redirect_url(&loc) {
-                                let ft = format_tag(&tag);
-                                let guess_zip = format!(
-                                    "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{ft}/PhoenixStereo-{ft}-win64.zip"
-                                );
-                                (tag, loc, None, UpdateImportance::Recommended, Some(guess_zip))
-                            } else {
-                                return UpdateCheckResult::NoReleaseYet;
+    let parsed = match https_get("api.github.com", &api_path, Some(headers), true, true) {
+        Ok(resp) if resp.status == 200 => match parse_github_release_json(&resp.body) {
+            Some(p) => p,
+            None => return UpdateCheckResult::Error("unexpected GitHub release JSON".to_string()),
+        },
+        Ok(resp) if resp.status == 404 => return UpdateCheckResult::NoReleaseYet,
+        Ok(_) | Err(_) => {
+            // Fallback: check github.com /releases/latest 302 redirect (no API rate limits)
+            let web_path = format!("/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
+            match https_get("github.com", &web_path, None, false, false) {
+                Ok(resp) if (300..400).contains(&resp.status) => {
+                    if let Some(loc) = resp.location {
+                        if let Some(tag) = parse_tag_from_redirect_url(&loc) {
+                            let ft = format_tag(&tag);
+                            let guess_zip = format!(
+                                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{ft}/PhoenixStereo-{ft}-win64.zip"
+                            );
+                            let guess_exe = format!(
+                                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{ft}/phoenix-stereo.exe"
+                            );
+                            let guess_dll = format!(
+                                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{ft}/phoenix_stereo_hook.dll"
+                            );
+                            ParsedGitHubRelease {
+                                tag,
+                                html_url: loc,
+                                message: None,
+                                importance: UpdateImportance::Recommended,
+                                zip_url: Some(guess_zip),
+                                exe_url: Some(guess_exe),
+                                dll_url: Some(guess_dll),
                             }
                         } else {
                             return UpdateCheckResult::NoReleaseYet;
                         }
+                    } else {
+                        return UpdateCheckResult::NoReleaseYet;
                     }
-                    Ok(resp) if resp.status == 404 => return UpdateCheckResult::NoReleaseYet,
-                    Ok(resp) => {
-                        return UpdateCheckResult::Error(format!(
-                            "GitHub returned HTTP {}",
-                            resp.status
-                        ))
-                    }
-                    Err(e) => return UpdateCheckResult::Error(e),
                 }
+                Ok(resp) if resp.status == 404 => return UpdateCheckResult::NoReleaseYet,
+                Ok(resp) => {
+                    return UpdateCheckResult::Error(format!(
+                        "GitHub returned HTTP {}",
+                        resp.status
+                    ))
+                }
+                Err(e) => return UpdateCheckResult::Error(e),
             }
-        };
+        }
+    };
 
-    if is_newer_version(current, &tag) {
-        let latest_version = format_tag(&tag);
-        let zip_url = zip_download_url.or_else(|| {
+    if is_newer_version(current, &parsed.tag) {
+        let latest_version = format_tag(&parsed.tag);
+        let exe_url = parsed.exe_url.or_else(|| {
             Some(format!(
-                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{latest_version}/PhoenixStereo-{latest_version}-win64.zip"
+                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{latest_version}/phoenix-stereo.exe"
+            ))
+        });
+        let dll_url = parsed.dll_url.or_else(|| {
+            Some(format!(
+                "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{latest_version}/phoenix_stereo_hook.dll"
             ))
         });
         UpdateCheckResult::UpdateAvailable(UpdateInfo {
             current_version: format_tag(current),
             latest_version,
-            release_url: url,
-            message,
-            importance,
-            zip_download_url: zip_url,
+            release_url: parsed.html_url,
+            message: parsed.message,
+            importance: parsed.importance,
+            zip_download_url: parsed.zip_url,
+            exe_download_url: exe_url,
+            dll_download_url: dll_url,
         })
     } else {
         UpdateCheckResult::UpToDate
@@ -989,6 +1051,39 @@ pub fn download_and_stage_update(
     Ok(pdir)
 }
 
+/// Downloads standalone `phoenix-stereo.exe` and `phoenix_stereo_hook.dll` assets directly
+/// and stages them into `<install_dir>\pending_update\`. Used when a GitHub Release publishes
+/// direct binaries without a `.zip` archive (or as fallback if `.zip` download fails).
+#[cfg(windows)]
+pub fn download_and_stage_direct_update(
+    exe_url: &str,
+    dll_url: &str,
+    latest_version: &str,
+    install_dir: &Path,
+) -> Result<PathBuf, String> {
+    let exe_bytes = https_download_bytes(exe_url, 16 * 1024 * 1024)?;
+    if exe_bytes.len() <= 256 || &exe_bytes[0..2] != b"MZ" {
+        return Err("Downloaded phoenix-stereo.exe is not a valid PE binary".into());
+    }
+    let dll_bytes = https_download_bytes(dll_url, 16 * 1024 * 1024)?;
+    if dll_bytes.len() <= 256 || &dll_bytes[0..2] != b"MZ" {
+        return Err("Downloaded phoenix_stereo_hook.dll is not a valid PE binary".into());
+    }
+
+    let pdir = install_dir.join("pending_update");
+    let _ = fs::remove_dir_all(&pdir);
+    fs::create_dir_all(&pdir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+
+    fs::write(pdir.join("phoenix-stereo.exe"), &exe_bytes)
+        .map_err(|e| format!("Stage write exe failed: {e}"))?;
+    fs::write(pdir.join("phoenix_stereo_hook.dll"), &dll_bytes)
+        .map_err(|e| format!("Stage write dll failed: {e}"))?;
+    fs::write(pdir.join("version.txt"), format_tag(latest_version))
+        .map_err(|e| format!("Failed writing version.txt: {e}"))?;
+
+    Ok(pdir)
+}
+
 /// Atomically replaces a potentially running/loaded Windows PE binary by renaming the
 /// existing file to a unique `.old.<ts>` backup before copying the new binary into place.
 fn replace_binary_safely(src: &Path, dst: &Path, unique_id: u128) -> Result<u64, String> {
@@ -1129,12 +1224,16 @@ pub fn apply_staged_update(
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             std::thread::sleep(Duration::from_millis(200));
-            if Command::new(&exe_dst)
-                .current_dir(install_dir)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .is_ok()
+            let mut cmd = Command::new(&exe_dst);
+            cmd.current_dir(install_dir).creation_flags(CREATE_NO_WINDOW);
+            if let Ok(saved_csv) = fs::read_to_string(install_dir.join("phoenix_stereo_channels.txt"))
             {
+                let trimmed = saved_csv.trim();
+                if !trimmed.is_empty() {
+                    cmd.arg("--channels").arg(trimmed);
+                }
+            }
+            if cmd.spawn().is_ok() {
                 watcher_restarted = true;
             }
         }
@@ -1178,23 +1277,33 @@ mod tests {
             "name": "Phoenix Stereo v1.3.0",
             "body": "{critical}\r\n[Discord Phoenix 2.0 + DSP suite & auto-updater!]\r\n\r\n- [x] Fixed Canary\r\n- See [docs](https://github.com/99f9/PhoenixStereo)",
             "assets": [
-                { "browser_download_url": "https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/PhoenixStereo-v1.3.0-win64.zip" }
+                { "browser_download_url": "https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/PhoenixStereo-v1.3.0-win64.zip" },
+                { "browser_download_url": "https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/phoenix-stereo.exe" },
+                { "browser_download_url": "https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/phoenix_stereo_hook.dll" }
             ]
         }"#;
-        let (tag, url, msg, importance, zip_url) = parse_github_release_json(sample).unwrap();
-        assert_eq!(tag, "v1.3.0");
+        let parsed = parse_github_release_json(sample).unwrap();
+        assert_eq!(parsed.tag, "v1.3.0");
         assert_eq!(
-            url,
+            parsed.html_url,
             "https://github.com/99f9/PhoenixStereo/releases/tag/v1.3.0"
         );
         assert_eq!(
-            msg.as_deref(),
+            parsed.message.as_deref(),
             Some("Discord Phoenix 2.0 + DSP suite & auto-updater!")
         );
-        assert_eq!(importance, UpdateImportance::Critical);
+        assert_eq!(parsed.importance, UpdateImportance::Critical);
         assert_eq!(
-            zip_url.as_deref(),
+            parsed.zip_url.as_deref(),
             Some("https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/PhoenixStereo-v1.3.0-win64.zip")
+        );
+        assert_eq!(
+            parsed.exe_url.as_deref(),
+            Some("https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/phoenix-stereo.exe")
+        );
+        assert_eq!(
+            parsed.dll_url.as_deref(),
+            Some("https://github.com/99f9/PhoenixStereo/releases/download/v1.3.0/phoenix_stereo_hook.dll")
         );
     }
 

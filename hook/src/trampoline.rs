@@ -21,19 +21,26 @@ pub struct InlineHook {
 unsafe impl Send for InlineHook {}
 unsafe impl Sync for InlineHook {}
 
+/// Maximum sibling threads tracked on the stack while patching code pages.
+/// Fixed stack storage guarantees ZERO heap allocations after the first `SuspendThread`,
+/// preventing NT heap-lock deadlocks when a frozen thread owns the process heap lock.
+const MAX_FROZEN_THREADS: usize = 1024;
+
 /// Suspends all other threads in the current process while we atomically patch code pages.
 struct ThreadFreezeGuard {
-    handles: Vec<HANDLE>,
+    handles: [HANDLE; MAX_FROZEN_THREADS],
+    count: usize,
 }
 
 impl ThreadFreezeGuard {
     unsafe fn freeze_others() -> Self {
-        let mut handles = Vec::new();
+        let mut handles = [ptr::null_mut(); MAX_FROZEN_THREADS];
+        let mut count = 0usize;
         let pid = unsafe { GetCurrentProcessId() };
         let cur_tid = unsafe { GetCurrentThreadId() };
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return Self { handles };
+            return Self { handles, count };
         }
 
         let mut te = THREADENTRY32 {
@@ -46,13 +53,21 @@ impl ThreadFreezeGuard {
             dwFlags: 0,
         };
 
+        let access_full = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
         if unsafe { Thread32First(snap, &mut te) } != FALSE {
             loop {
-                if te.th32OwnerProcessID == pid && te.th32ThreadID != cur_tid {
-                    let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID) };
+                if te.th32OwnerProcessID == pid
+                    && te.th32ThreadID != cur_tid
+                    && count < MAX_FROZEN_THREADS
+                {
+                    let mut h = unsafe { OpenThread(access_full, FALSE, te.th32ThreadID) };
+                    if h.is_null() {
+                        h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID) };
+                    }
                     if !h.is_null() {
                         if unsafe { SuspendThread(h) } != u32::MAX {
-                            handles.push(h);
+                            handles[count] = h;
+                            count += 1;
                         } else {
                             unsafe { CloseHandle(h) };
                         }
@@ -64,13 +79,30 @@ impl ThreadFreezeGuard {
             }
         }
         unsafe { CloseHandle(snap) };
-        Self { handles }
+        Self { handles, count }
+    }
+
+    /// Relocates any frozen thread whose `RIP` lies inside `[from_start, from_start + len)`
+    /// to the equivalent instruction offset in `[to_start, to_start + len)` before resuming.
+    unsafe fn relocate_rip(&self, from_start: usize, len: usize, to_start: usize) {
+        let from_end = from_start.saturating_add(len);
+        for &h in &self.handles[..self.count] {
+            let mut ctx = CONTEXT64::zeroed();
+            ctx.context_flags = CONTEXT_CONTROL;
+            if unsafe { GetThreadContext(h, &mut ctx) } != FALSE {
+                let rip = ctx.rip as usize;
+                if rip >= from_start && rip < from_end {
+                    ctx.rip = (to_start + (rip - from_start)) as u64;
+                    let _ = unsafe { SetThreadContext(h, &ctx) };
+                }
+            }
+        }
     }
 }
 
 impl Drop for ThreadFreezeGuard {
     fn drop(&mut self) {
-        for &h in &self.handles {
+        for &h in &self.handles[..self.count] {
             unsafe {
                 ResumeThread(h);
                 CloseHandle(h);
@@ -140,7 +172,7 @@ impl InlineHook {
         orig_slot.store(tramp as usize, Ordering::Release);
 
         // 2. Suspend sibling threads and overwrite target prologue.
-        let _freeze = unsafe { ThreadFreezeGuard::freeze_others() };
+        let freeze = unsafe { ThreadFreezeGuard::freeze_others() };
         let mut old_prot: DWORD = 0;
         let ok = unsafe {
             VirtualProtect(
@@ -152,6 +184,7 @@ impl InlineHook {
         };
         if ok == FALSE {
             orig_slot.store(0, Ordering::Release);
+            drop(freeze);
             unsafe { VirtualFree(tramp as *mut c_void, 0, MEM_RELEASE) };
             return Err("VirtualProtect failed on target");
         }
@@ -165,6 +198,8 @@ impl InlineHook {
             let mut tmp: DWORD = 0;
             VirtualProtect(target as *mut c_void, stolen_len, old_prot, &mut tmp);
             FlushInstructionCache(GetCurrentProcess(), target as *const c_void, stolen_len);
+            // Redirect any thread suspended mid-prologue onto the matching trampoline instruction.
+            freeze.relocate_rip(target as usize, stolen_len, tramp as usize);
         }
 
         Ok(Self {
@@ -177,7 +212,7 @@ impl InlineHook {
 
     /// Restores the original prologue bytes.
     pub unsafe fn restore(&self) {
-        let _freeze = unsafe { ThreadFreezeGuard::freeze_others() };
+        let freeze = unsafe { ThreadFreezeGuard::freeze_others() };
         let mut old_prot: DWORD = 0;
         let ok = unsafe {
             VirtualProtect(
@@ -197,6 +232,11 @@ impl InlineHook {
                     self.target as *const c_void,
                     self.stolen_len,
                 );
+                freeze.relocate_rip(
+                    self.trampoline as usize,
+                    self.stolen_len,
+                    self.target as usize,
+                );
             }
         }
     }
@@ -213,6 +253,14 @@ mod tests {
     unsafe extern "C" fn test_detour(a: i32, b: i32) -> i32 {
         let orig: FnAdd = unsafe { core::mem::transmute(TEST_ORIG.load(Ordering::Acquire)) };
         unsafe { orig(a, b) + 100 }
+    }
+
+    #[test]
+    fn context64_abi_layout() {
+        assert_eq!(core::mem::size_of::<CONTEXT64>(), 1232);
+        assert_eq!(core::mem::align_of::<CONTEXT64>(), 16);
+        assert_eq!(core::mem::offset_of!(CONTEXT64, context_flags), 0x30);
+        assert_eq!(core::mem::offset_of!(CONTEXT64, rip), 0xF8);
     }
 
     #[test]

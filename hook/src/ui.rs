@@ -648,7 +648,7 @@ impl UiState {
             return HitZone::None;
         }
 
-        if !self.is_critical_update() && in_rect(lx, ly, 230, 9, 254, 33) {
+        if !self.update_screen && !self.is_critical_update() && in_rect(lx, ly, 230, 9, 254, 33) {
             return HitZone::HeaderThemeCycle;
         }
         if !self.is_critical_update() && in_rect(lx, ly, 258, 9, 282, 33) {
@@ -720,8 +720,11 @@ impl UiState {
                     if in_rect(lx, ly, 18, 226, 130, 340) {
                         return HitZone::RotaryGain;
                     }
-                    // Header 0 dB reset pill (x = 256..299, y = 226..242)
-                    if self.cfg.gain_db != 0 && in_rect(lx, ly, 256, 226, 299, 242) {
+                    // Header 0 dB reset pill (x = 256..299, y = 226..242) — hidden while CLIP/LIMIT badge is shown
+                    if self.cfg.gain_db != 0
+                        && !self.telemetry.clipping
+                        && in_rect(lx, ly, 256, 226, 299, 242)
+                    {
                         return HitZone::GainResetBtn;
                     }
                     // Row 1: SOFT LIM | HARD CLIP segmented switch (y = 248..274)
@@ -1476,6 +1479,7 @@ impl UiState {
         let h = (cr.bottom - cr.top).max(1);
 
         let mem_dc = unsafe { self.backbuf.ensure(hdc_screen, w, h) };
+        unsafe { gp_cache_flush() };
 
         if self.is_minimized() {
             unsafe { self.paint_pill(mem_dc, w, h) };
@@ -1486,6 +1490,7 @@ impl UiState {
         }
 
         unsafe {
+            gp_cache_flush();
             BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
         }
     }
@@ -2954,6 +2959,7 @@ impl UiState {
             );
 
             // Strictly clip ALL internal glow, arc, ticks, needle, and pivot hub inside the VU glass
+            gp_cache_flush();
             let saved = SaveDC(dc);
             let _ = IntersectClipRect(
                 dc,
@@ -3187,6 +3193,7 @@ impl UiState {
                 bezel_inner,
             );
 
+            gp_cache_flush();
             let _ = RestoreDC(dc, saved);
         }
     }
@@ -5270,6 +5277,23 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_CAPTURECHANGED => {
+            let was_dragging = state.dragging_rotary
+                || state.dragging_slider.is_some()
+                || state.dragging_window;
+            if was_dragging {
+                let had_dirty = state.slider_dirty && (state.dragging_rotary || state.dragging_slider.is_some());
+                state.dragging_rotary = false;
+                state.dragging_slider = None;
+                state.dragging_window = false;
+                state.drag_moved = false;
+                if had_dirty {
+                    state.commit_config();
+                }
+                unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+            }
+            0
+        }
         WM_LBUTTONUP => {
             if state.dragging_rotary {
                 state.dragging_rotary = false;
@@ -5612,15 +5636,44 @@ const fn colorref_to_argb(c: COLORREF, alpha: u8) -> u32 {
     ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
 }
 
-unsafe fn with_gp_graphics<F: FnOnce(GpGraphics)>(dc: HDC, f: F) {
-    let mut g: GpGraphics = core::ptr::null_mut();
-    if unsafe { GdipCreateFromHDC(dc, &mut g) } == 0 && !g.is_null() {
-        unsafe {
-            GdipSetSmoothingMode(g, GP_SMOOTHING_ANTIALIAS);
-            GdipSetPixelOffsetMode(g, GP_PIXEL_OFFSET_HALF);
-            f(g);
-            GdipDeleteGraphics(g);
+thread_local! {
+    static GP_FRAME_CACHE: core::cell::Cell<(HDC, GpGraphics)> =
+        const { core::cell::Cell::new((core::ptr::null_mut(), core::ptr::null_mut())) };
+}
+
+unsafe fn gp_cache_flush() {
+    GP_FRAME_CACHE.with(|cell| {
+        let (_, g) = cell.replace((core::ptr::null_mut(), core::ptr::null_mut()));
+        if !g.is_null() {
+            unsafe { GdipDeleteGraphics(g) };
         }
+    });
+}
+
+unsafe fn with_gp_graphics<F: FnOnce(GpGraphics)>(dc: HDC, f: F) {
+    let g = GP_FRAME_CACHE.with(|cell| {
+        let (cached_dc, cached_g) = cell.get();
+        if cached_dc == dc && !cached_g.is_null() {
+            return cached_g;
+        }
+        if !cached_g.is_null() {
+            unsafe { GdipDeleteGraphics(cached_g) };
+            cell.set((core::ptr::null_mut(), core::ptr::null_mut()));
+        }
+        let mut fresh: GpGraphics = core::ptr::null_mut();
+        if unsafe { GdipCreateFromHDC(dc, &mut fresh) } == 0 && !fresh.is_null() {
+            unsafe {
+                GdipSetSmoothingMode(fresh, GP_SMOOTHING_ANTIALIAS);
+                GdipSetPixelOffsetMode(fresh, GP_PIXEL_OFFSET_HALF);
+            }
+            cell.set((dc, fresh));
+            fresh
+        } else {
+            core::ptr::null_mut()
+        }
+    });
+    if !g.is_null() {
+        f(g);
     }
 }
 

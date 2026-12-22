@@ -260,12 +260,45 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+/// Finds the value slice following a real JSON object property `"key":` while properly
+/// skipping string contents and escaped quotes so occurrences inside string values never collide.
 fn find_json_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    Some(rest[colon + 1..].trim_start())
+    let bytes = json.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let str_start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let str_end = i;
+            i += 1; // step past closing quote
+            let after = &json[i..];
+            let trimmed = after.trim_start();
+            if let Some(after_colon) = trimmed.strip_prefix(':') {
+                if &bytes[str_start..str_end] == kbytes {
+                    return Some(after_colon.trim_start());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 pub fn json_get_str(json: &str, key: &str) -> Option<String> {
@@ -717,11 +750,43 @@ pub fn apply_ini_presets(install_dir: &Path, bitrate_preset: &str, stereo_extras
     }
 }
 
+fn detect_installed_version(install_dir: &Path) -> String {
+    let exe = install_dir.join(EXE_NAME);
+    if exe.is_file() {
+        if let Ok(out) = std::os::windows::process::CommandExt::creation_flags(
+            Command::new(&exe)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+            CREATE_NO_WINDOW,
+        )
+        .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(tok) = text
+                    .split_whitespace()
+                    .find(|t| t.starts_with('v') && t.len() >= 4 && t.as_bytes()[1].is_ascii_digit())
+                {
+                    return tok.trim().to_string();
+                }
+            }
+        }
+    }
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
 pub fn scan_system_json() -> String {
     let builds = scan_discord_builds();
     let procs = list_running_processes();
     let install_dir = default_install_dir();
     let installed = install_dir.join(EXE_NAME).is_file() && install_dir.join(DLL_NAME).is_file();
+    let installed_version = if installed {
+        detect_installed_version(&install_dir)
+    } else {
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    };
 
     let saved_channels = fs::read_to_string(install_dir.join(CHANNELS_FILE))
         .unwrap_or_default()
@@ -754,9 +819,9 @@ pub fn scan_system_json() -> String {
         .collect();
 
     format!(
-        r#"{{"type":"scan","installed":{},"installedVersion":"v{}","watcherRunning":{},"installDir":"{}","installDirDisplay":"%LOCALAPPDATA%\\PhoenixStereo","savedChannels":"{}","autoStart":{},"bitrate":"{}","stereoExtras":{},"builds":[{}]}}"#,
+        r#"{{"type":"scan","installed":{},"installedVersion":"{}","watcherRunning":{},"installDir":"{}","installDirDisplay":"%LOCALAPPDATA%\\PhoenixStereo","savedChannels":"{}","autoStart":{},"bitrate":"{}","stereoExtras":{},"builds":[{}]}}"#,
         installed,
-        env!("CARGO_PKG_VERSION"),
+        json_escape(&installed_version),
         watcher_running,
         json_escape(&install_dir.to_string_lossy()),
         json_escape(&saved_channels),
@@ -1348,7 +1413,6 @@ fn run_deploy_inner<F: Fn(String)>(is_update: bool, opts: &DeployOptions, emit: 
         "1 / 5 steps",
         "Fetching latest release from GitHub (99f9/PhoenixStereo)…",
     );
-    stop_watchers();
 
     let resolved: Result<(PathBuf, PathBuf, String), String> =
         match download_from_github_releases() {
@@ -1412,6 +1476,7 @@ fn run_deploy_inner<F: Fn(String)>(is_update: bool, opts: &DeployOptions, emit: 
         "3 / 5 steps",
         "Deploying phoenix-stereo.exe & hook DLL…",
     );
+    stop_watchers();
     if let Err(e) = fs::create_dir_all(&opts.install_dir) {
         emit_error(
             &emit,
@@ -1612,6 +1677,10 @@ mod tests {
             json_get_str_array(raw, "channels"),
             vec!["stable".to_string(), "canary".to_string()]
         );
+
+        // Keys embedded inside string values must never shadow real JSON properties
+        let tricky = r#"{"body":"mentions \"tag_name\": \"fake\" inside text","tag_name":"v1.5.0"}"#;
+        assert_eq!(json_get_str(tricky, "tag_name").as_deref(), Some("v1.5.0"));
     }
 
     #[test]

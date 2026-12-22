@@ -170,10 +170,13 @@ static ORIG_MIX_MONO_CONST_GAIN: AtomicUsize = AtomicUsize::new(0);
 // Auto-extracted `AudioDeviceManager` capture_format offsets (0x738/0x820 on 2.0, 0x748 on Beta)
 static CAPTURE_SR_OFF: AtomicUsize = AtomicUsize::new(0x748);
 static CAPTURE_CH_OFF: AtomicUsize = AtomicUsize::new(0x74c);
-// Auto-extracted tap & OggOpus header offsets (+0x20 / +0x2c / +0x36 on Phoenix 2.0)
+// Auto-extracted tap, OggOpus, CodecSelection & opus::Encoder struct offsets
 static TAP_CH_OFF: AtomicUsize = AtomicUsize::new(0x20);
 static TAP_CONSUMER_CH_OFF: AtomicUsize = AtomicUsize::new(0x2c);
 static OGG_HEADER_CH_OFF: AtomicUsize = AtomicUsize::new(0x36);
+static SELECTION_STEREO_OFF: AtomicUsize = AtomicUsize::new(0x58);
+static RAW_OPUS_ST_OFF: AtomicUsize = AtomicUsize::new(0x28);
+static RAW_OPUS_CH_OFF: AtomicUsize = AtomicUsize::new(0x32);
 
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -181,13 +184,40 @@ static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
 static STEREO_MIC_TEST_FRAMES: AtomicU64 = AtomicU64::new(0);
 static STEREO_VOICEMSG_FRAMES: AtomicU64 = AtomicU64::new(0);
-// Set to 1 by `Conn::set_codecs` when forcing a mono mic selection `0 -> 1`,
-// and consumed by `OpusEncoder::new` so mic encoders are never mistaken for native Go Live stereo.
+// Incremented by `Conn::set_codecs` when configuring a mic connection (first force `0 -> 1`
+// or re-negotiation on a known mic `Conn*`) and decremented by `OpusEncoder::new`, so mic
+// encoders are never mistaken for native Go Live / Screenshare stereo encoders.
 static PENDING_FORCED_MIC_ENCODER: AtomicU32 = AtomicU32::new(0);
+
+// Lock-free table of `Conn*` pointers seen with mono `stereo_send == 0` (mic connections).
+const MAX_MIC_CONNS: usize = 16;
+static MIC_CONNS: [AtomicUsize; MAX_MIC_CONNS] = [const { AtomicUsize::new(0) }; MAX_MIC_CONNS];
+static MIC_CONN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn track_mic_conn(conn: *mut u8) {
+    let addr = conn as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &MIC_CONNS {
+        if slot.load(Ordering::Relaxed) == addr {
+            return;
+        }
+    }
+    let idx = MIC_CONN_NEXT.fetch_add(1, Ordering::Relaxed) % MAX_MIC_CONNS;
+    MIC_CONNS[idx].store(addr, Ordering::Release);
+}
+
+fn is_known_mic_conn(conn: *mut u8) -> bool {
+    let addr = conn as usize;
+    if addr == 0 {
+        return false;
+    }
+    MIC_CONNS.iter().any(|slot| slot.load(Ordering::Acquire) == addr)
+}
 
 // Config generation counter for lock-free live mid-call Opus CTL updates on the audio thread
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
-static LAST_APPLIED_GEN: AtomicU64 = AtomicU64::new(0);
 // Default packed bits: all audio toggles on, mic_test_stereo=1, voice_msg_stereo=1@128k, bitrate=320k, complexity=8, lsb_depth=24
 static HOT_CFG: AtomicU64 = AtomicU64::new(
     0x7F | (8u64 << 8) | (24u64 << 16) | (1u64 << 24) | (1u64 << 25) | (128u64 << 26) | (320u64 << 36),
@@ -197,7 +227,6 @@ static LOGGED_FIRST_FRAME_ENC: AtomicUsize = AtomicUsize::new(0);
 static ENCODE_ERR_LOGGED: AtomicU32 = AtomicU32::new(0);
 // Lock-free linear gain multiplier for built-in dB volume booster (1.0 = 0 dB)
 static GAIN_MULT_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
-static LAST_APPLIED_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
 #[inline]
 fn db_to_linear(db: i16) -> f32 {
@@ -207,9 +236,6 @@ fn db_to_linear(db: i16) -> f32 {
         10.0f32.powf((db as f32) / 20.0)
     }
 }
-
-// Persistent audio-thread DSP state (exclusively accessed by the Opus encoder audio thread).
-static mut AUDIO_DSP_STATE: dsp::DspState = dsp::DspState::new();
 
 // Live telemetry read by the overlay UI timer (lock-free)
 static LAST_ENCODE_TICK: AtomicU64 = AtomicU64::new(0);
@@ -238,35 +264,44 @@ static UPDATE_STAGED_READY: AtomicBool = AtomicBool::new(false);
 static UPDATE_INSTALLED: AtomicBool = AtomicBool::new(false);
 static UPDATE_FAILED: AtomicBool = AtomicBool::new(false);
 
-// Lock-free tracker of stereo (2-channel) OpusEncoder* pointers so ctl overrides
-// never touch unrelated 1-channel encoders (e.g., voice-message / clip recorders).
+// Lock-free tracker of stereo (2-channel) OpusEncoder* pointers + per-encoder applied config
+// generation so ctl overrides never touch unrelated 1-channel encoders and multiple concurrent
+// encoders each receive live mid-call config updates independently.
 const MAX_TRACKED_ENCODERS: usize = 64;
 static STEREO_ENCODERS: [AtomicUsize; MAX_TRACKED_ENCODERS] =
     [const { AtomicUsize::new(0) }; MAX_TRACKED_ENCODERS];
+static STEREO_ENCODER_GENS: [AtomicU64; MAX_TRACKED_ENCODERS] =
+    [const { AtomicU64::new(0) }; MAX_TRACKED_ENCODERS];
 static STEREO_ENCODER_NEXT: AtomicUsize = AtomicUsize::new(0);
 
-fn track_stereo_encoder(st: *mut c_void) {
+fn track_stereo_encoder(st: *mut c_void, applied_gen: u64) {
     let addr = st as usize;
     if addr == 0 {
         return;
     }
-    for slot in &STEREO_ENCODERS {
+    for (idx, slot) in STEREO_ENCODERS.iter().enumerate() {
         if slot.load(Ordering::Relaxed) == addr {
+            STEREO_ENCODER_GENS[idx].store(applied_gen, Ordering::Release);
             return;
         }
     }
     let idx = STEREO_ENCODER_NEXT.fetch_add(1, Ordering::Relaxed) % MAX_TRACKED_ENCODERS;
+    STEREO_ENCODER_GENS[idx].store(applied_gen, Ordering::Release);
     STEREO_ENCODERS[idx].store(addr, Ordering::Release);
 }
 
-fn is_tracked_stereo_encoder(st: *mut c_void) -> bool {
+fn find_tracked_stereo_encoder(st: *mut c_void) -> Option<usize> {
     let addr = st as usize;
     if addr == 0 {
-        return false;
+        return None;
     }
     STEREO_ENCODERS
         .iter()
-        .any(|slot| slot.load(Ordering::Acquire) == addr)
+        .position(|slot| slot.load(Ordering::Acquire) == addr)
+}
+
+fn is_tracked_stereo_encoder(st: *mut c_void) -> bool {
+    find_tracked_stereo_encoder(st).is_some()
 }
 
 const MAX_VOICEMSG_ENCODERS: usize = 32;
@@ -300,6 +335,8 @@ fn is_voicemsg_encoder(st: *mut c_void) -> bool {
 }
 
 struct TlsStereoScratch {
+    call_dsp: dsp::DspState,
+    call_last_gain: f32,
     lb_ready: bool,
     lb_src: usize,
     lb_len: usize,
@@ -317,6 +354,8 @@ struct TlsStereoScratch {
 impl TlsStereoScratch {
     fn new() -> Self {
         Self {
+            call_dsp: dsp::DspState::new(),
+            call_last_gain: 1.0,
             lb_ready: false,
             lb_src: 0,
             lb_len: 0,
@@ -588,16 +627,24 @@ pub(crate) fn trigger_one_click_update() {
     }
     UPDATE_FAILED.store(false, Ordering::Release);
 
-    let zip_url = info.zip_download_url.clone().unwrap_or_else(|| {
+    let latest_ver = info.latest_version.clone();
+    let zip_url = info.zip_download_url.clone();
+    let exe_url = info.exe_download_url.clone().unwrap_or_else(|| {
         format!(
-            "https://github.com/{}/{}/releases/download/{}/PhoenixStereo-{}-win64.zip",
+            "https://github.com/{}/{}/releases/download/{}/phoenix-stereo.exe",
             updater::GITHUB_OWNER,
             updater::GITHUB_REPO,
-            info.latest_version,
-            info.latest_version
+            latest_ver
         )
     });
-    let latest_ver = info.latest_version.clone();
+    let dll_url = info.dll_download_url.clone().unwrap_or_else(|| {
+        format!(
+            "https://github.com/{}/{}/releases/download/{}/phoenix_stereo_hook.dll",
+            updater::GITHUB_OWNER,
+            updater::GITHUB_REPO,
+            latest_ver
+        )
+    });
     let already_staged = UPDATE_STAGED_READY.load(Ordering::Acquire)
         && updater::staged_update_version(&dir).as_deref() == Some(latest_ver.as_str());
 
@@ -609,14 +656,25 @@ pub(crate) fn trigger_one_click_update() {
 
     std::thread::spawn(move || {
         log_line(&format!(
-            "1-click update started: target={latest_ver} dir={} url={zip_url}",
-            dir.display()
+            "1-click update started: target={latest_ver} dir={} zip={:?} exe={exe_url}",
+            dir.display(),
+            zip_url
         ));
 
         let stage_res = if already_staged {
             Ok(dir.join("pending_update"))
+        } else if let Some(ref zurl) = zip_url {
+            match updater::download_and_stage_update(zurl, &latest_ver, &dir) {
+                Ok(p) => Ok(p),
+                Err(zip_err) => {
+                    log_line(&format!(
+                        "ZIP update download failed ({zip_err}); falling back to direct release binaries..."
+                    ));
+                    updater::download_and_stage_direct_update(&exe_url, &dll_url, &latest_ver, &dir)
+                }
+            }
         } else {
-            updater::download_and_stage_update(&zip_url, &latest_ver, &dir)
+            updater::download_and_stage_direct_update(&exe_url, &dll_url, &latest_ver, &dir)
         };
 
         match stage_res {
@@ -908,23 +966,31 @@ unsafe extern "C" fn detour_conn_set_codecs(
     let cfg = reload_config(false);
     ENCODER_EPOCH.fetch_add(1, Ordering::Release);
     if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) && !selection.is_null() {
-        // Offset +0x58 inside CodecSelection is `stereo_send: bool`.
-        let stereo_ptr = unsafe { selection.add(0x58) };
+        let stereo_off = SELECTION_STEREO_OFF.load(Ordering::Relaxed);
+        let stereo_ptr = unsafe { selection.add(stereo_off) };
         let prev = unsafe { *stereo_ptr };
         if prev != 1 {
             unsafe { *stereo_ptr = 1 };
-            PENDING_FORCED_MIC_ENCODER.store(1, Ordering::Release);
+            track_mic_conn(conn);
+            PENDING_FORCED_MIC_ENCODER.fetch_add(1, Ordering::AcqRel);
             let br_str = if cfg.bitrate_kbps == 0 {
                 "auto".to_string()
             } else {
                 format!("{}k", cfg.bitrate_kbps)
             };
             log_line(&format!(
-                "Conn::set_codecs: forced stereo_send {prev} -> 1 (bitrate={br_str} cbr={} celt={})",
+                "Conn::set_codecs: forced stereo_send {prev} -> 1 (conn={conn:?}, +0x{stereo_off:x}, bitrate={br_str} cbr={} celt={})",
                 cfg.cbr, cfg.force_celt
             ));
+        } else if is_known_mic_conn(conn) {
+            PENDING_FORCED_MIC_ENCODER.fetch_add(1, Ordering::AcqRel);
+            log_line(&format!(
+                "Conn::set_codecs: known mic conn={conn:?} re-negotiated with stereo_send=1"
+            ));
         } else {
-            log_line("Conn::set_codecs: stereo_send already 1");
+            log_line(&format!(
+                "Conn::set_codecs: native stereo conn={conn:?} (stereo_send already 1)"
+            ));
         }
     }
     let orig: FnConnSetCodecs =
@@ -939,9 +1005,23 @@ unsafe extern "C" fn detour_opus_encoder_new(
     cfg_ptr: *const u8,
 ) -> *mut u8 {
     let cfg = reload_config(false);
-    let consumed_forced_mic = PENDING_FORCED_MIC_ENCODER
-        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok();
+    let consumed_forced_mic = {
+        let mut cur = PENDING_FORCED_MIC_ENCODER.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                break false;
+            }
+            match PENDING_FORCED_MIC_ENCODER.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(next) => cur = next,
+            }
+        }
+    };
     let native_stereo = stereo_enum == 1 && !consumed_forced_mic;
     let effective = if cfg.enabled && !CRITICAL_UPDATE_LOCK.load(Ordering::Relaxed) {
         1
@@ -986,8 +1066,8 @@ unsafe extern "C" fn detour_opus_encoder_create(
             // Voice Message encoders are configured in `detour_raw_opus_encoder_new`;
             // native Go Live / Soundshare stereo encoders must not receive mic DSP.
         } else if hot.enabled {
-            track_stereo_encoder(st);
-            LAST_APPLIED_GEN.store(CONFIG_GEN.load(Ordering::Acquire), Ordering::Release);
+            let cur_gen = CONFIG_GEN.load(Ordering::Acquire);
+            track_stereo_encoder(st, cur_gen);
             let orig_ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
             if orig_ctl_addr != 0 {
                 let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(orig_ctl_addr) };
@@ -1323,14 +1403,16 @@ unsafe extern "C" fn detour_opus_encode_float(
     let orig: FnOpusEncodeFloat =
         unsafe { core::mem::transmute(ORIG_OPUS_ENCODE_FLOAT.load(Ordering::Acquire)) };
 
-    let tracked = is_tracked_stereo_encoder(st);
+    let tracked_slot = find_tracked_stereo_encoder(st);
+    let tracked = tracked_slot.is_some();
     let hot = HotConfig::load();
 
-    // Apply live UI/config edits directly on the audio thread owning `st` (100% lock-free).
-    if tracked {
+    // Apply live UI/config edits directly on the audio thread owning `st` (100% lock-free),
+    // tracked per-encoder slot so concurrent encoders never miss an update.
+    if let Some(slot_idx) = tracked_slot {
         let cfg_gen = CONFIG_GEN.load(Ordering::Acquire);
-        if cfg_gen != LAST_APPLIED_GEN.load(Ordering::Relaxed) {
-            LAST_APPLIED_GEN.store(cfg_gen, Ordering::Release);
+        if cfg_gen != STEREO_ENCODER_GENS[slot_idx].load(Ordering::Relaxed) {
+            STEREO_ENCODER_GENS[slot_idx].store(cfg_gen, Ordering::Release);
             let orig_ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
             if orig_ctl_addr != 0 {
                 let ctl: FnOpusEncoderCtl = unsafe { core::mem::transmute(orig_ctl_addr) };
@@ -1353,29 +1435,34 @@ unsafe extern "C" fn detour_opus_encode_float(
         let sample_count = frames * 2;
         let src = unsafe { core::slice::from_raw_parts(pcm, sample_count) };
         let target_gain = f32::from_bits(GAIN_MULT_BITS.load(Ordering::Relaxed));
-        let prev_gain = f32::from_bits(LAST_APPLIED_GAIN_BITS.load(Ordering::Relaxed));
-        let ramping = (target_gain - prev_gain).abs() > 1e-4;
         let dsp_cfg = dsp::HotDspConfig::load();
-        let run_dsp = hot.enabled
-            && (dsp_cfg.is_active() || ramping || (target_gain - 1.0).abs() > 1e-4);
 
-        let active_samples: &[f32] = if run_dsp {
-            let res = unsafe {
-                let st_dsp = &mut *core::ptr::addr_of_mut!(AUDIO_DSP_STATE);
-                st_dsp.process_frame(
-                    src,
-                    &mut boosted_buf[..sample_count],
-                    frames,
-                    &dsp_cfg,
-                    prev_gain,
-                    target_gain,
-                )
-            };
+        let ran_dsp = TLS_STEREO_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let prev_gain = scratch.call_last_gain;
+            let ramping = (target_gain - prev_gain).abs() > 1e-4;
+            let run_dsp = hot.enabled
+                && (dsp_cfg.is_active() || ramping || (target_gain - 1.0).abs() > 1e-4);
+            if !run_dsp {
+                return false;
+            }
+            let res = scratch.call_dsp.process_frame(
+                src,
+                &mut boosted_buf[..sample_count],
+                frames,
+                &dsp_cfg,
+                prev_gain,
+                target_gain,
+            );
             clipped_any = res.clipped;
             gate_closed = res.gate_closed;
             if ramping {
-                LAST_APPLIED_GAIN_BITS.store(target_gain.to_bits(), Ordering::Relaxed);
+                scratch.call_last_gain = target_gain;
             }
+            true
+        });
+
+        let active_samples: &[f32] = if ran_dsp {
             effective_pcm = boosted_buf.as_ptr();
             &boosted_buf[..sample_count]
         } else {
@@ -1722,8 +1809,10 @@ unsafe extern "C" fn detour_raw_opus_encoder_new(
         let ret = unsafe { orig(out, sr_enum, 1 /* Stereo */, 1 /* Audio */) };
         IN_VOICEMSG_ENCODER_NEW.with(|c| c.set(false));
 
-        if !out.is_null() && unsafe { *out.add(0x32) } == 1 {
-            let raw_st = unsafe { *(out.add(0x28) as *const *mut c_void) };
+        let raw_st_off = RAW_OPUS_ST_OFF.load(Ordering::Relaxed);
+        let raw_ch_off = RAW_OPUS_CH_OFF.load(Ordering::Relaxed);
+        if !out.is_null() && unsafe { *out.add(raw_ch_off) } == 1 {
+            let raw_st = unsafe { *(out.add(raw_st_off) as *const *mut c_void) };
             if !raw_st.is_null() {
                 track_voicemsg_encoder(raw_st);
                 let ctl_addr = ORIG_OPUS_ENCODER_CTL.load(Ordering::Acquire);
@@ -1773,8 +1862,10 @@ unsafe extern "C" fn detour_raw_opus_encode_float(
 ) -> *mut u8 {
     let orig: FnRawOpusEncodeFloat =
         unsafe { core::mem::transmute(ORIG_RAW_OPUS_ENCODE_FLOAT.load(Ordering::Acquire)) };
-    if !enc.is_null() && unsafe { *enc.add(0x32) } == 1 && pcm_len == 960 {
-        let raw_st = unsafe { *(enc.add(0x28) as *const *mut c_void) };
+    let raw_st_off = RAW_OPUS_ST_OFF.load(Ordering::Relaxed);
+    let raw_ch_off = RAW_OPUS_CH_OFF.load(Ordering::Relaxed);
+    if !enc.is_null() && unsafe { *enc.add(raw_ch_off) } == 1 && pcm_len == 960 {
+        let raw_st = unsafe { *(enc.add(raw_st_off) as *const *mut c_void) };
         if is_voicemsg_encoder(raw_st) {
             let hot = HotConfig::load();
             let mut local_stereo = [0.0f32; 1920];
@@ -1961,6 +2052,9 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     TAP_CH_OFF.store(resolved.tap_ch_off, Ordering::Release);
     TAP_CONSUMER_CH_OFF.store(resolved.tap_consumer_ch_off, Ordering::Release);
     OGG_HEADER_CH_OFF.store(resolved.ogg_header_ch_off, Ordering::Release);
+    SELECTION_STEREO_OFF.store(resolved.selection_stereo_off, Ordering::Release);
+    RAW_OPUS_ST_OFF.store(resolved.raw_opus_st_off, Ordering::Release);
+    RAW_OPUS_CH_OFF.store(resolved.raw_opus_ch_off, Ordering::Release);
     let is_phoenix_2 = mod_label == "discord_media_core.dll";
     let expected_total = if is_phoenix_2 || resolved.tap_producer_push.is_some() {
         ResolvedStereo::TOTAL_HOOKS
@@ -1969,12 +2063,15 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     };
     HOOKS_TOTAL_COUNT.store(expected_total as u32, Ordering::Release);
     log_line(&format!(
-        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x} tap_ch=+{:#x}/+{:#x} ogg_ch=+{:#x}",
+        "Audio engine in {mod_label} base={base:?} .text rva={text_rva:#x} len={text_len:#x} | capture_fmt=+{:#x}/+{:#x} tap_ch=+{:#x}/+{:#x} ogg_ch=+{:#x} sel_st=+{:#x} opus_raw=+{:#x}/+{:#x}",
         resolved.capture_sr_off,
         resolved.capture_ch_off,
         resolved.tap_ch_off,
         resolved.tap_consumer_ch_off,
-        resolved.ogg_header_ch_off
+        resolved.ogg_header_ch_off,
+        resolved.selection_stereo_off,
+        resolved.raw_opus_st_off,
+        resolved.raw_opus_ch_off
     ));
 
     let mut installed = Vec::new();
@@ -2142,7 +2239,7 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
 pub unsafe extern "system" fn DllMain(
     hinst_dll: HMODULE,
     fdw_reason: DWORD,
-    _lpv_reserved: *mut c_void,
+    lpv_reserved: *mut c_void,
 ) -> BOOL {
     match fdw_reason {
         DLL_PROCESS_ATTACH => {
@@ -2164,11 +2261,15 @@ pub unsafe extern "system" fn DllMain(
         }
         DLL_PROCESS_DETACH => {
             SHUTDOWN_REQUESTED.store(true, Ordering::Release);
-            ui::stop_ui_thread();
-            if let Some(lock) = INSTALLED_HOOKS.get() {
-                if let Ok(hooks) = lock.lock() {
-                    for h in hooks.iter().rev() {
-                        unsafe { h.restore() };
+            // When `lpv_reserved != null`, the process is terminating: never call SuspendThread,
+            // Mutex::lock, or UI/GDI teardown under the Windows Loader Lock (prevents exit deadlocks).
+            if lpv_reserved.is_null() {
+                ui::stop_ui_thread();
+                if let Some(lock) = INSTALLED_HOOKS.get() {
+                    if let Ok(hooks) = lock.try_lock() {
+                        for h in hooks.iter().rev() {
+                            unsafe { h.restore() };
+                        }
                     }
                 }
             }

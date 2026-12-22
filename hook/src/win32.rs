@@ -42,6 +42,9 @@ pub const PAGE_EXECUTE_READWRITE: DWORD = 0x40;
 
 pub const TH32CS_SNAPTHREAD: DWORD = 0x0000_0004;
 pub const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
+pub const THREAD_GET_CONTEXT: DWORD = 0x0008;
+pub const THREAD_SET_CONTEXT: DWORD = 0x0010;
+pub const CONTEXT_CONTROL: DWORD = 0x0010_0001;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 // Window styles & flags
@@ -89,6 +92,7 @@ pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
 pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_HOTKEY: UINT = 0x0312;
 
@@ -238,6 +242,27 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
+#[repr(C, align(16))]
+pub struct CONTEXT64 {
+    pub _head: [u8; 0x30],
+    pub context_flags: DWORD,
+    pub _mid: [u8; 0xF8 - 0x34],
+    pub rip: u64,
+    pub _tail: [u8; 1232 - 0x100],
+}
+
+impl CONTEXT64 {
+    pub const fn zeroed() -> Self {
+        Self {
+            _head: [0; 0x30],
+            context_flags: 0,
+            _mid: [0; 0xF8 - 0x34],
+            rip: 0,
+            _tail: [0; 1232 - 0x100],
+        }
+    }
+}
+
 #[repr(C)]
 pub struct THREADENTRY32 {
     pub dwSize: DWORD,
@@ -355,6 +380,8 @@ unsafe extern "system" {
     pub fn OpenThread(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwThreadId: DWORD) -> HANDLE;
     pub fn SuspendThread(hThread: HANDLE) -> DWORD;
     pub fn ResumeThread(hThread: HANDLE) -> DWORD;
+    pub fn GetThreadContext(hThread: HANDLE, lpContext: *mut CONTEXT64) -> BOOL;
+    pub fn SetThreadContext(hThread: HANDLE, lpContext: *const CONTEXT64) -> BOOL;
 }
 
 #[link(name = "user32")]
