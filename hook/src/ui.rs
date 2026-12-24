@@ -17,9 +17,12 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use phoenix_stereo_shared::{
-    updater::{self, UpdateImportance, UpdateInfo},
-    AudioProfile, StereoConfig, UiTheme, GATE_OFF_DB, MAX_EQ_DB, MAX_GAIN_DB, MIN_EQ_DB,
-    MIN_GAIN_DB,
+    updater::{
+        self, AnnouncementDisplay, AnnouncementInfo, AnnouncementLevel, UpdateImportance,
+        UpdateInfo,
+    },
+    AudioProfile, LoudMicProfile, StereoConfig, UiTheme, GATE_BOOST_PRESETS, GATE_OFF_DB,
+    MAX_EQ_DB, MAX_GAIN_DB, MAX_MID_BOOST_DB, MAX_PRESENCE_DB, MIN_EQ_DB, MIN_GAIN_DB,
 };
 
 use crate::wasapi::{self, WasapiMicInfo};
@@ -101,9 +104,13 @@ const PILL_W: i32 = 186;
 const PILL_H: i32 = 32;
 const PANEL_W: i32 = 320;
 const PANEL_H: i32 = 516;
+const ANNOUNCEMENT_EXTRA_H: i32 = 32;
+const DT_END_ELLIPSIS: DWORD = 0x0000_8000;
 
 const GAIN_PRESETS: [i16; 5] = [0, 6, 12, 18, 24];
 const GAIN_LABELS: [&str; 5] = ["0 dB", "+6 dB", "+12 dB", "+18 dB", "+24 dB"];
+
+const GATE_BOOST_ALL_LABELS: [&str; 5] = ["1x", "2x", "5x", "10x", "20x"];
 
 const HAAS_PRESETS: [u8; 5] = [0, 4, 8, 12, 18];
 const HAAS_LABELS: [&str; 5] = ["Off", "4ms", "8ms", "12ms", "18ms"];
@@ -127,6 +134,21 @@ const TOGGLE_LABELS: [&str; 9] = [
 ];
 
 const COL_WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+
+#[inline]
+const fn mix_color(a: COLORREF, b: COLORREF, num: u32, den: u32) -> COLORREF {
+    let ar = a & 0xFF;
+    let ag = (a >> 8) & 0xFF;
+    let ab = (a >> 16) & 0xFF;
+    let br = b & 0xFF;
+    let bg = (b >> 8) & 0xFF;
+    let bb = (b >> 16) & 0xFF;
+    let inv = den - num;
+    let r = ((ar * inv + br * num) / den) as u8;
+    let g = ((ag * inv + bg * num) / den) as u8;
+    let bl = ((ab * inv + bb * num) / den) as u8;
+    rgb(r, g, bl)
+}
 
 #[derive(Clone, Copy)]
 struct ThemePalette {
@@ -257,8 +279,9 @@ fn theme_palette(theme: UiTheme) -> ThemePalette {
 enum Tab {
     Main = 0,
     Dsp = 1,
-    Codec = 2,
-    Theme = 3,
+    LoudMic = 2,
+    Codec = 3,
+    Theme = 4,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,6 +292,11 @@ enum SliderKind {
     EqBass,
     EqMid,
     EqTreble,
+    LoudMax,
+    LoudOtt,
+    LoudPresence,
+    LoudSat,
+    LoudMid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,6 +328,16 @@ enum HitZone {
     HpfToggle,
     CompToggle,
     GatePreset(usize),
+    // LoudMic tab
+    LoudMicToggle,
+    LoudMicProfileBtn(usize),
+    LoudMaxToggle,
+    LoudOttToggle,
+    LoudPresToggle,
+    LoudSatToggle,
+    LoudMidToggle,
+    LoudRawApmToggle,
+    LoudGatePreset(usize),
     // Sliders
     Slider(SliderKind),
     // Codec tab
@@ -309,6 +347,8 @@ enum HitZone {
     CheckUpdateBtn,
     // Footer & Update screen
     CreditsLink,
+    AnnouncementAction,
+    AnnouncementDismiss,
     UpdateInstallBtn,
     UpdateOpenBtn,
     UpdateDismissBtn,
@@ -489,6 +529,8 @@ struct UiState {
     update_screen: bool,
     update_dismissed: bool,
     update_auto_expanded: bool,
+    announcement: Option<AnnouncementInfo>,
+    last_ann_gen: u64,
     fonts: Fonts,
     backbuf: BackBuffer,
 }
@@ -501,6 +543,8 @@ impl UiState {
         let update_info = crate::available_update();
         let update_screen = update_info.is_some();
         let update_auto_expanded = update_screen && cfg.ui_minimized;
+        let announcement = crate::current_announcement();
+        let last_ann_gen = crate::announcement_generation();
         let snap = crate::read_telemetry();
         Self {
             hwnd,
@@ -550,6 +594,8 @@ impl UiState {
             update_screen,
             update_dismissed: false,
             update_auto_expanded,
+            announcement,
+            last_ann_gen,
             fonts,
             backbuf: BackBuffer::empty(),
         }
@@ -583,7 +629,7 @@ impl UiState {
 
     #[inline]
     fn is_minimized(&self) -> bool {
-        if self.is_critical_update() {
+        if self.is_critical_update() || self.is_fullscreen_announcement() {
             return false;
         }
         self.cfg.ui_minimized && !self.update_auto_expanded
@@ -600,11 +646,53 @@ impl UiState {
     }
 
     #[inline]
+    fn visible_announcement(&self) -> Option<&AnnouncementInfo> {
+        let ann = self.announcement.as_ref()?;
+        if ann.dismissible
+            && !self.cfg.dismissed_announcement_id.is_empty()
+            && self.cfg.dismissed_announcement_id == ann.id
+        {
+            return None;
+        }
+        Some(ann)
+    }
+
+    #[inline]
+    fn is_fullscreen_announcement(&self) -> bool {
+        self.visible_announcement()
+            .map(|a| a.display == AnnouncementDisplay::Fullscreen)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_locked_fullscreen_announcement(&self) -> bool {
+        self.visible_announcement()
+            .map(|a| a.display == AnnouncementDisplay::Fullscreen && !a.dismissible)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn has_bottom_announcement_banner(&self) -> bool {
+        self.visible_announcement()
+            .map(|a| a.display == AnnouncementDisplay::Banner)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn panel_height(&self) -> i32 {
+        if self.has_bottom_announcement_banner() {
+            PANEL_H + ANNOUNCEMENT_EXTRA_H
+        } else {
+            PANEL_H
+        }
+    }
+
+    #[inline]
     fn desired_size(&self) -> (i32, i32) {
         if self.is_minimized() {
             (self.s(PILL_W), self.s(PILL_H))
         } else {
-            (self.s(PANEL_W), self.s(PANEL_H))
+            (self.s(PANEL_W), self.s(self.panel_height()))
         }
     }
 
@@ -648,16 +736,21 @@ impl UiState {
             return HitZone::None;
         }
 
-        if !self.update_screen && !self.is_critical_update() && in_rect(lx, ly, 230, 9, 254, 33) {
+        let locked_screen = self.is_critical_update() || self.is_locked_fullscreen_announcement();
+        if !self.update_screen && !self.is_fullscreen_announcement() && !locked_screen && in_rect(lx, ly, 230, 9, 254, 33) {
             return HitZone::HeaderThemeCycle;
         }
-        if !self.is_critical_update() && in_rect(lx, ly, 258, 9, 282, 33) {
+        if !locked_screen && !self.is_fullscreen_announcement() && in_rect(lx, ly, 258, 9, 282, 33) {
             return HitZone::BtnMinimize;
         }
-        if in_rect(lx, ly, 286, 9, 310, 33) {
+        if !self.is_locked_fullscreen_announcement() && in_rect(lx, ly, 286, 9, 310, 33) {
             return HitZone::BtnHide;
         }
-        if !self.update_screen && self.update_info.is_some() && in_rect(lx, ly, 138, 11, 224, 30) {
+        if !self.update_screen
+            && !self.is_fullscreen_announcement()
+            && self.update_info.is_some()
+            && in_rect(lx, ly, 138, 11, 224, 30)
+        {
             return HitZone::UpdateHeaderPill;
         }
         if in_rect(lx, ly, 0, 0, PANEL_W, 40) {
@@ -681,7 +774,35 @@ impl UiState {
                     return HitZone::UpdateDismissBtn;
                 }
             }
-            if in_rect(lx, ly, 64, 476, 256, 494) {
+            if in_rect(lx, ly, 64, 474, 256, 490) {
+                return HitZone::CreditsLink;
+            }
+            if let Some(ann) = self
+                .visible_announcement()
+                .filter(|a| a.display == AnnouncementDisplay::Banner)
+            {
+                if ann.dismissible && in_rect(lx, ly, 290, 513, 307, 537) {
+                    return HitZone::AnnouncementDismiss;
+                }
+                if ann.url.is_some() && in_rect(lx, ly, 12, 510, 308, 540) {
+                    return HitZone::AnnouncementAction;
+                }
+            }
+            return HitZone::None;
+        }
+
+        // Fullscreen announcement screen hit zones (non-skippable unless `dismissible: true`)
+        if let Some(ann) = self
+            .visible_announcement()
+            .filter(|a| a.display == AnnouncementDisplay::Fullscreen)
+        {
+            if ann.url.is_some() && in_rect(lx, ly, 22, 336, 298, 380) {
+                return HitZone::AnnouncementAction;
+            }
+            if ann.dismissible && in_rect(lx, ly, 22, 388, 298, 422) {
+                return HitZone::AnnouncementDismiss;
+            }
+            if in_rect(lx, ly, 64, 474, 256, 490) {
                 return HitZone::CreditsLink;
             }
             return HitZone::None;
@@ -695,17 +816,20 @@ impl UiState {
             return HitZone::WasapiStrip;
         }
 
-        // 4-Tab bar (y = 138..164): Main | DSP | Codec | Theme
-        if in_rect(lx, ly, 12, 138, 83, 164) {
+        // 5-Tab bar (y = 138..164): Main | DSP | LOUD | Codec | Theme
+        if in_rect(lx, ly, 12, 138, 69, 164) {
             return HitZone::TabBtn(Tab::Main);
         }
-        if in_rect(lx, ly, 87, 138, 158, 164) {
+        if in_rect(lx, ly, 72, 138, 129, 164) {
             return HitZone::TabBtn(Tab::Dsp);
         }
-        if in_rect(lx, ly, 162, 138, 233, 164) {
+        if in_rect(lx, ly, 132, 138, 189, 164) {
+            return HitZone::TabBtn(Tab::LoudMic);
+        }
+        if in_rect(lx, ly, 192, 138, 249, 164) {
             return HitZone::TabBtn(Tab::Codec);
         }
-        if in_rect(lx, ly, 237, 138, 308, 164) {
+        if in_rect(lx, ly, 252, 138, 308, 164) {
             return HitZone::TabBtn(Tab::Theme);
         }
 
@@ -852,6 +976,50 @@ impl UiState {
                     }
                 }
             }
+            Tab::LoudMic => {
+                // Card 1: LoudMic Master + LoudMic-only Profiles (y = 170..234)
+                if in_rect(lx, ly, 12, 170, 308, 198) {
+                    return HitZone::LoudMicToggle;
+                }
+                let pw = 66;
+                let pgap = 5;
+                for i in 0..LoudMicProfile::ALL.len() {
+                    let bx = 20 + (i as i32) * (pw + pgap);
+                    if in_rect(lx, ly, bx, 202, bx + pw, 226) {
+                        return HitZone::LoudMicProfileBtn(i);
+                    }
+                }
+
+                // Card 2: 5 Loudness Stages (y = 240..396)
+                let rows = [
+                    (247, HitZone::LoudMaxToggle, SliderKind::LoudMax),
+                    (276, HitZone::LoudOttToggle, SliderKind::LoudOtt),
+                    (305, HitZone::LoudPresToggle, SliderKind::LoudPresence),
+                    (334, HitZone::LoudSatToggle, SliderKind::LoudSat),
+                    (363, HitZone::LoudMidToggle, SliderKind::LoudMid),
+                ];
+                for (ry, tog_hz, s_kind) in rows {
+                    if in_rect(lx, ly, 18, ry, 96, ry + 22) {
+                        return tog_hz;
+                    }
+                    if in_rect(lx, ly, 102, ry, 256, ry + 22) {
+                        return HitZone::Slider(s_kind);
+                    }
+                }
+
+                // Card 3: Raw Output Stage (y = 402..468)
+                if in_rect(lx, ly, 212, 407, 300, 425) {
+                    return HitZone::LoudRawApmToggle;
+                }
+                let gbw = 45;
+                let gbgap = 4;
+                for i in 0..GATE_BOOST_PRESETS.len() {
+                    let bx = 58 + (i as i32) * (gbw + gbgap);
+                    if in_rect(lx, ly, bx, 434, bx + gbw, 458) {
+                        return HitZone::LoudGatePreset(i);
+                    }
+                }
+            }
             Tab::Codec => {
                 // Voice Bitrate preset pills (y = 194..216)
                 let bw = 44;
@@ -889,8 +1057,19 @@ impl UiState {
             }
         }
 
-        if in_rect(lx, ly, 64, 476, 256, 494) {
+        if in_rect(lx, ly, 64, 474, 256, 490) {
             return HitZone::CreditsLink;
+        }
+        if let Some(ann) = self
+            .visible_announcement()
+            .filter(|a| a.display == AnnouncementDisplay::Banner)
+        {
+            if ann.dismissible && in_rect(lx, ly, 290, 513, 307, 537) {
+                return HitZone::AnnouncementDismiss;
+            }
+            if ann.url.is_some() && in_rect(lx, ly, 12, 510, 308, 540) {
+                return HitZone::AnnouncementAction;
+            }
         }
         HitZone::None
     }
@@ -954,6 +1133,85 @@ impl UiState {
                     false
                 }
             }
+            SliderKind::LoudMax | SliderKind::LoudOtt | SliderKind::LoudSat => {
+                let (l, r) = (106, 252);
+                let f = (lx.clamp(l, r) - l) as f32 / (r - l) as f32;
+                let pct = ((f * 100.0 / 5.0).round() as u8 * 5).min(100);
+                let mut changed = false;
+                if pct > 0 && !self.cfg.loudmic_enabled {
+                    self.cfg.loudmic_enabled = true;
+                    changed = true;
+                }
+                match kind {
+                    SliderKind::LoudMax => {
+                        if pct > 0 && !self.cfg.loud_maximizer {
+                            self.cfg.loud_maximizer = true;
+                            changed = true;
+                        }
+                        if self.cfg.loud_max_amount != pct {
+                            self.cfg.loud_max_amount = pct;
+                            changed = true;
+                        }
+                    }
+                    SliderKind::LoudOtt => {
+                        if pct > 0 && !self.cfg.loud_ott {
+                            self.cfg.loud_ott = true;
+                            changed = true;
+                        }
+                        if self.cfg.loud_ott_amount != pct {
+                            self.cfg.loud_ott_amount = pct;
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        if pct > 0 && !self.cfg.loud_saturator {
+                            self.cfg.loud_saturator = true;
+                            changed = true;
+                        }
+                        if self.cfg.loud_sat_drive != pct {
+                            self.cfg.loud_sat_drive = pct;
+                            changed = true;
+                        }
+                    }
+                }
+                changed
+            }
+            SliderKind::LoudPresence | SliderKind::LoudMid => {
+                let (l, r) = (106, 252);
+                let f = (lx.clamp(l, r) - l) as f32 / (r - l) as f32;
+                let max_v = if kind == SliderKind::LoudPresence {
+                    MAX_PRESENCE_DB
+                } else {
+                    MAX_MID_BOOST_DB
+                };
+                let db = (f * (max_v as f32)).round() as u8;
+                let db = db.min(max_v);
+                let mut changed = false;
+                if db > 0 && !self.cfg.loudmic_enabled {
+                    self.cfg.loudmic_enabled = true;
+                    changed = true;
+                }
+                if kind == SliderKind::LoudPresence {
+                    if db > 0 && !self.cfg.loud_presence {
+                        self.cfg.loud_presence = true;
+                        changed = true;
+                    }
+                    if self.cfg.loud_presence_db != db {
+                        self.cfg.loud_presence_db = db;
+                        changed = true;
+                    }
+                } else {
+                    if db > 0 && !self.cfg.loud_mid_boost {
+                        self.cfg.loud_mid_boost = true;
+                        changed = true;
+                    }
+                    if self.cfg.loud_mid_boost_db != db {
+                        self.cfg.loud_mid_boost_db = db;
+                        changed = true;
+                    }
+                }
+                changed
+            }
         };
 
         if changed {
@@ -975,6 +1233,11 @@ impl UiState {
             SliderKind::EqBass => self.cfg.eq_bass_db = 0,
             SliderKind::EqMid => self.cfg.eq_mid_db = 0,
             SliderKind::EqTreble => self.cfg.eq_treble_db = 0,
+            SliderKind::LoudMax => self.cfg.loud_max_amount = 65,
+            SliderKind::LoudOtt => self.cfg.loud_ott_amount = 50,
+            SliderKind::LoudPresence => self.cfg.loud_presence_db = 5,
+            SliderKind::LoudSat => self.cfg.loud_sat_drive = 35,
+            SliderKind::LoudMid => self.cfg.loud_mid_boost_db = 3,
         }
         self.commit_config();
         unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
@@ -1112,6 +1375,26 @@ impl UiState {
     }
 
     unsafe fn update_telemetry(&mut self) {
+        let ann_gen = crate::announcement_generation();
+        if ann_gen != self.last_ann_gen {
+            let was_banner = self.has_bottom_announcement_banner();
+            let was_full = self.is_fullscreen_announcement();
+            self.announcement = crate::current_announcement();
+            self.last_ann_gen = ann_gen;
+            let now_banner = self.has_bottom_announcement_banner();
+            let now_full = self.is_fullscreen_announcement();
+            if now_full {
+                self.user_hidden = false;
+                self.hover = HitZone::None;
+                unsafe { self.sync_with_owner(true) };
+            } else if was_banner != now_banner || was_full != now_full {
+                self.hover = HitZone::None;
+                unsafe { self.sync_with_owner(true) };
+            } else if now_banner && self.shown {
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+        }
+
         if self.update_info.is_none() {
             if let Some(info) = crate::available_update() {
                 let is_crit = info.importance == UpdateImportance::Critical;
@@ -1250,6 +1533,9 @@ impl UiState {
 
     unsafe fn handle_hotkey(&mut self, id: i32) {
         if id == HOTKEY_TOGGLE_UI {
+            if self.is_locked_fullscreen_announcement() {
+                return;
+            }
             self.user_hidden = !self.user_hidden;
             unsafe { self.sync_with_owner(true) };
         }
@@ -1273,7 +1559,7 @@ impl UiState {
                 }
             }
             HitZone::BtnMinimize => {
-                if self.is_critical_update() {
+                if self.is_critical_update() || self.is_fullscreen_announcement() {
                     return;
                 }
                 self.cfg.ui_minimized = true;
@@ -1283,6 +1569,9 @@ impl UiState {
                 unsafe { self.sync_with_owner(true) };
             }
             HitZone::BtnHide => {
+                if self.is_locked_fullscreen_announcement() {
+                    return;
+                }
                 self.user_hidden = true;
                 self.hover = HitZone::None;
                 if self.shown {
@@ -1322,6 +1611,88 @@ impl UiState {
                 if let Some(&db) = GAIN_PRESETS.get(idx) {
                     self.cfg.gain_db = db;
                     self.commit_config();
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::LoudMicToggle => {
+                self.cfg.loudmic_enabled = !self.cfg.loudmic_enabled;
+                self.commit_config();
+                self.show_toast(if self.cfg.loudmic_enabled {
+                    "LOUD Engine: ON"
+                } else {
+                    "LOUD Engine: OFF"
+                });
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudMicProfileBtn(idx) => {
+                if let Some(&prof) = LoudMicProfile::ALL.get(idx) {
+                    prof.apply_to(&mut self.cfg);
+                    self.commit_config();
+                    self.show_toast(format!("LoudMic Profile: {}", prof.label()));
+                    unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+                }
+            }
+            HitZone::LoudMaxToggle => {
+                self.cfg.loud_maximizer = !self.cfg.loud_maximizer;
+                if self.cfg.loud_maximizer {
+                    self.cfg.loudmic_enabled = true;
+                }
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudOttToggle => {
+                self.cfg.loud_ott = !self.cfg.loud_ott;
+                if self.cfg.loud_ott {
+                    self.cfg.loudmic_enabled = true;
+                }
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudPresToggle => {
+                self.cfg.loud_presence = !self.cfg.loud_presence;
+                if self.cfg.loud_presence {
+                    self.cfg.loudmic_enabled = true;
+                }
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudSatToggle => {
+                self.cfg.loud_saturator = !self.cfg.loud_saturator;
+                if self.cfg.loud_saturator {
+                    self.cfg.loudmic_enabled = true;
+                }
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudMidToggle => {
+                self.cfg.loud_mid_boost = !self.cfg.loud_mid_boost;
+                if self.cfg.loud_mid_boost {
+                    self.cfg.loudmic_enabled = true;
+                }
+                self.commit_config();
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudRawApmToggle => {
+                self.cfg.loud_raw_apm = !self.cfg.loud_raw_apm;
+                self.commit_config();
+                self.show_toast(if self.cfg.loud_raw_apm {
+                    "Raw Pre-APM Bypass: ON (stops Discord AGC ducking)"
+                } else {
+                    "Raw Pre-APM Bypass: OFF"
+                });
+                unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
+            }
+            HitZone::LoudGatePreset(idx) => {
+                if let Some(&mult) = GATE_BOOST_PRESETS.get(idx) {
+                    self.cfg.gate_boost_x = mult;
+                    self.commit_config();
+                    if mult <= 1 {
+                        self.show_toast("Gate Boost: 1x (Standard)");
+                    } else {
+                        self.show_toast(format!(
+                            "Gate Boost: {mult}x (Raw unclamped Opus overdrive)"
+                        ));
+                    }
                     unsafe { InvalidateRect(self.hwnd, core::ptr::null(), FALSE) };
                 }
             }
@@ -1464,6 +1835,24 @@ impl UiState {
             HitZone::CreditsLink => {
                 open_url_in_browser("https://github.com/99f9");
             }
+            HitZone::AnnouncementAction => {
+                if let Some(url) = self.visible_announcement().and_then(|a| a.url.clone()) {
+                    open_url_in_browser(&url);
+                    self.show_toast("Opening announcement link...");
+                }
+            }
+            HitZone::AnnouncementDismiss => {
+                if let Some(id) = self
+                    .visible_announcement()
+                    .filter(|a| a.dismissible)
+                    .map(|a| a.id.clone())
+                {
+                    self.cfg.dismissed_announcement_id = id;
+                    self.hover = HitZone::None;
+                    self.commit_config();
+                    unsafe { self.sync_with_owner(true) };
+                }
+            }
             _ => {}
         }
     }
@@ -1485,6 +1874,8 @@ impl UiState {
             unsafe { self.paint_pill(mem_dc, w, h) };
         } else if (self.update_screen || self.is_critical_update()) && self.update_info.is_some() {
             unsafe { self.paint_update_screen(mem_dc, w, h) };
+        } else if self.is_fullscreen_announcement() {
+            unsafe { self.paint_announcement_screen(mem_dc, w, h) };
         } else {
             unsafe { self.paint_panel(mem_dc, w, h) };
         }
@@ -2092,6 +2483,273 @@ impl UiState {
         unsafe { self.paint_footer(dc) };
     }
 
+    unsafe fn paint_announcement_screen(&self, dc: HDC, w: i32, h: i32) {
+        let Some(ann) = self.visible_announcement() else {
+            return;
+        };
+        let p = self.pal();
+        let theme = self.cfg.ui_theme;
+        let (accent, cta_ink, badge_lbl, icon_txt, default_title) = match ann.level {
+            AnnouncementLevel::Promo => (p.gold, rgb(0x14, 0x11, 0x08), "PROMO", "★", "ANNOUNCEMENT"),
+            AnnouncementLevel::Warn => (p.gold, rgb(0x14, 0x11, 0x08), "NOTICE", "!", "IMPORTANT NOTICE"),
+            AnnouncementLevel::Critical => (p.rose, COL_WHITE, "CRITICAL", "!", "CRITICAL NOTICE"),
+            AnnouncementLevel::Info => (p.sky, p.on_accent, "UPDATE", "i", "ANNOUNCEMENT"),
+        };
+
+        unsafe {
+            fill_rect(dc, 0, 0, w, h, p.bg);
+            if theme.uses_analog_vu() {
+                let mut y = 0;
+                let step = self.s(4).max(3);
+                let line_col = rgb(0x1E, 0x21, 0x27);
+                while y < h {
+                    fill_rect(dc, 0, y, w, y + 1, line_col);
+                    y += step;
+                }
+            }
+            fill_rect(dc, 0, 0, w, self.s(40), p.hdr_bg);
+            fill_rect(dc, 0, 0, w, self.s(2).max(2), accent);
+            fill_rect(dc, 0, self.s(39), w, self.s(40), p.border);
+            stroke_rect(dc, 0, 0, w - 1, h - 1, accent);
+            if theme.uses_analog_vu() {
+                let ph = self.panel_height();
+                self.paint_rack_screw(dc, 7, 7);
+                self.paint_rack_screw(dc, PANEL_W - 7, 7);
+                self.paint_rack_screw(dc, 7, ph - 7);
+                self.paint_rack_screw(dc, PANEL_W - 7, ph - 7);
+            }
+
+            // Header (draggable only — no minimize / no close / non-skippable)
+            fill_circle(dc, self.s(14), self.s(17), self.s(7), accent);
+            draw_text(
+                dc,
+                "Phoenix Stereo",
+                self.s(26),
+                self.s(2),
+                self.s(186),
+                self.s(40),
+                if theme == UiTheme::Mana {
+                    self.fonts.title
+                } else {
+                    self.fonts.mono_bold
+                },
+                p.bright,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let badge_r = if ann.dismissible { 280 } else { 306 };
+            let badge_l = if ann.dismissible { 196 } else { 214 };
+            fill_round_rect(
+                dc,
+                self.s(badge_l),
+                self.s(11),
+                self.s(badge_r),
+                self.s(30),
+                self.s(p.btn_r),
+                mix_color(p.inset, accent, 18, 100),
+                accent,
+            );
+            draw_text(
+                dc,
+                badge_lbl,
+                self.s(badge_l),
+                self.s(11),
+                self.s(badge_r),
+                self.s(30),
+                self.fonts.mono_tiny,
+                accent,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            if ann.dismissible {
+                let hide_bg = if self.hover == HitZone::BtnHide {
+                    p.rose
+                } else {
+                    p.hdr_bg
+                };
+                fill_round_rect(
+                    dc,
+                    self.s(286),
+                    self.s(9),
+                    self.s(310),
+                    self.s(33),
+                    self.s(p.btn_r),
+                    hide_bg,
+                    hide_bg,
+                );
+                draw_text(
+                    dc,
+                    "×",
+                    self.s(286),
+                    self.s(8),
+                    self.s(310),
+                    self.s(33),
+                    self.fonts.title,
+                    p.bright,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // Hero badge & title (y = 58..158)
+            fill_round_rect(
+                dc,
+                self.s(137),
+                self.s(58),
+                self.s(183),
+                self.s(104),
+                self.s(23),
+                mix_color(p.surface, accent, 16, 100),
+                accent,
+            );
+            draw_text(
+                dc,
+                icon_txt,
+                self.s(137),
+                self.s(56),
+                self.s(183),
+                self.s(104),
+                self.fonts.ver,
+                accent,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let title_str = ann.title.as_deref().unwrap_or(default_title);
+            draw_text(
+                dc,
+                title_str,
+                self.s(16),
+                self.s(114),
+                self.s(304),
+                self.s(138),
+                self.fonts.hero,
+                if ann.level == AnnouncementLevel::Critical {
+                    p.rose
+                } else {
+                    p.bright
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                "LIVE ANNOUNCEMENT",
+                self.s(16),
+                self.s(139),
+                self.s(304),
+                self.s(155),
+                self.fonts.mono_tiny,
+                accent,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Message card (y = 168..318)
+            let card_bg = mix_color(p.surface, accent, 8, 100);
+            fill_round_rect(
+                dc,
+                self.s(22),
+                self.s(168),
+                self.s(298),
+                self.s(318),
+                self.s(p.card_r),
+                card_bg,
+                mix_color(p.border, accent, 60, 100),
+            );
+            fill_round_rect(
+                dc,
+                self.s(26),
+                self.s(178),
+                self.s(30),
+                self.s(308),
+                self.s(2),
+                accent,
+                accent,
+            );
+            draw_text(
+                dc,
+                &ann.text,
+                self.s(40),
+                self.s(184),
+                self.s(286),
+                self.s(306),
+                self.fonts.reg,
+                p.bright,
+                DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            // Primary CTA button (y = 336..380) when URL is configured
+            if ann.url.is_some() {
+                let hov = self.hover == HitZone::AnnouncementAction;
+                let btn_bg = if hov {
+                    mix_color(accent, COL_WHITE, 22, 100)
+                } else {
+                    accent
+                };
+                fill_round_rect(
+                    dc,
+                    self.s(22),
+                    self.s(336),
+                    self.s(298),
+                    self.s(380),
+                    self.s(p.card_r),
+                    btn_bg,
+                    btn_bg,
+                );
+                let cta_lbl = match ann.cta.as_deref() {
+                    Some(c) => format!("{c}  ↗"),
+                    None => "Open Link  ↗".to_string(),
+                };
+                draw_text(
+                    dc,
+                    &cta_lbl,
+                    self.s(22),
+                    self.s(336),
+                    self.s(298),
+                    self.s(380),
+                    self.fonts.bold,
+                    cta_ink,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+
+            // Secondary Continue/Dismiss button (y = 388..422) when `dismissible: true`
+            if ann.dismissible {
+                let dis_hov = self.hover == HitZone::AnnouncementDismiss;
+                fill_round_rect(
+                    dc,
+                    self.s(22),
+                    self.s(388),
+                    self.s(298),
+                    self.s(422),
+                    self.s(p.card_r),
+                    if dis_hov { p.hover } else { p.surface },
+                    if dis_hov { accent } else { p.border },
+                );
+                draw_text(
+                    dc,
+                    "Continue",
+                    self.s(22),
+                    self.s(388),
+                    self.s(298),
+                    self.s(422),
+                    self.fonts.bold,
+                    if dis_hov { p.bright } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            let note_top = if ann.dismissible { 434 } else { 398 };
+            draw_text(
+                dc,
+                "Auto-refreshes every hour · Drag top bar to move",
+                self.s(16),
+                self.s(note_top),
+                self.s(304),
+                self.s(note_top + 26),
+                self.fonts.small,
+                p.muted,
+                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+            );
+        }
+
+        unsafe { self.paint_footer(dc) };
+    }
+
     unsafe fn paint_panel(&self, dc: HDC, w: i32, h: i32) {
         let p = self.pal();
         let theme = self.cfg.ui_theme;
@@ -2116,10 +2774,11 @@ impl UiState {
             fill_rect(dc, 0, self.s(39), w, self.s(40), p.border);
             stroke_rect(dc, 0, 0, w - 1, h - 1, p.border);
             if theme.uses_analog_vu() {
+                let ph = self.panel_height();
                 self.paint_rack_screw(dc, 7, 7);
                 self.paint_rack_screw(dc, PANEL_W - 7, 7);
-                self.paint_rack_screw(dc, 7, PANEL_H - 7);
-                self.paint_rack_screw(dc, PANEL_W - 7, PANEL_H - 7);
+                self.paint_rack_screw(dc, 7, ph - 7);
+                self.paint_rack_screw(dc, PANEL_W - 7, ph - 7);
             }
         }
 
@@ -2270,24 +2929,33 @@ impl UiState {
         // --- Live Signal Stage (y = 46..132, customized per theme) ---
         unsafe { self.paint_signal_stage(dc) };
 
-        // --- 4-Tab Bar (y = 138..164): Main | DSP | Codec | Theme ---
+        // --- 5-Tab Bar (y = 138..164): Main | DSP | LOUD | Codec | Theme ---
         let tabs = [
-            (Tab::Main, "Main", 12, 83),
-            (Tab::Dsp, "DSP", 87, 158),
-            (Tab::Codec, "Codec", 162, 233),
-            (Tab::Theme, "Theme", 237, 308),
+            (Tab::Main, "Main", 12, 69),
+            (Tab::Dsp, "DSP", 72, 129),
+            (Tab::LoudMic, "LOUD", 132, 189),
+            (Tab::Codec, "Codec", 192, 249),
+            (Tab::Theme, "Theme", 252, 308),
         ];
         for (t, lbl, l, r) in tabs {
             let active = self.tab == t;
             let hov = self.hover == HitZone::TabBtn(t);
+            let loud_lit = t == Tab::LoudMic && (self.cfg.loudmic_enabled || self.cfg.gate_boost_x > 1);
+            let act_col = if t == Tab::LoudMic { p.rose } else { p.sky };
             let bg = if active {
-                p.sky
+                act_col
             } else if hov {
                 p.hover
             } else {
                 p.surface
             };
-            let bdr = if active { p.sky } else { p.border };
+            let bdr = if active {
+                act_col
+            } else if loud_lit {
+                p.rose
+            } else {
+                p.border
+            };
             unsafe {
                 self.paint_btn_box(dc, l, 138, r, 164, bg, bdr, active);
                 draw_text(
@@ -2297,8 +2965,14 @@ impl UiState {
                     self.s(138),
                     self.s(r),
                     self.s(164),
-                    self.fonts.bold,
-                    if active { p.on_accent } else { p.text },
+                    self.fonts.small,
+                    if active {
+                        p.on_accent
+                    } else if loud_lit {
+                        p.rose
+                    } else {
+                        p.text
+                    },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -2307,6 +2981,7 @@ impl UiState {
         match self.tab {
             Tab::Main => unsafe { self.paint_tab_main(dc) },
             Tab::Dsp => unsafe { self.paint_tab_dsp(dc) },
+            Tab::LoudMic => unsafe { self.paint_tab_loudmic(dc) },
             Tab::Codec => unsafe { self.paint_tab_codec(dc) },
             Tab::Theme => unsafe { self.paint_tab_theme(dc) },
         }
@@ -3851,7 +4526,16 @@ impl UiState {
                 let cw = self.s(92);
                 let cy = self.s(323);
                 let ch = self.s(5).max(4);
-                fill_round_rect(dc, cl, cy, cl + cw, cy + ch, ch, rgb(0x1E, 0x21, 0x2A), rgb(0x1E, 0x21, 0x2A));
+                fill_round_rect(
+                    dc,
+                    cl,
+                    cy,
+                    cl + cw,
+                    cy + ch,
+                    ch,
+                    rgb(0x1E, 0x21, 0x2A),
+                    rgb(0x1E, 0x21, 0x2A),
+                );
                 let c_mid = cl + cw / 2;
                 fill_rect(dc, c_mid, cy - 1, c_mid + 1, cy + ch + 1, p.border);
                 if self.telemetry.active {
@@ -4609,6 +5293,292 @@ impl UiState {
         }
     }
 
+    unsafe fn paint_tab_loudmic(&self, dc: HDC) {
+        let p = self.pal();
+        let lm_prof = LoudMicProfile::detect(&self.cfg);
+        let lm_on = self.cfg.loudmic_enabled;
+
+        // --- Card 1: LoudMic Master + LoudMic-Only Profiles (y = 170..234) ---
+        unsafe {
+            let m_bg = if self.hover == HitZone::LoudMicToggle {
+                p.hover
+            } else {
+                p.surface
+            };
+            let m_bdr = if lm_on { p.rose } else { p.border };
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(170),
+                self.s(308),
+                self.s(234),
+                self.s(p.card_r),
+                m_bg,
+                m_bdr,
+            );
+            draw_text(
+                dc,
+                "LOUD Engine",
+                self.s(20),
+                self.s(174),
+                self.s(150),
+                self.s(194),
+                self.fonts.bold,
+                p.bright,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text(
+                dc,
+                lm_prof.map(|pr| pr.label()).unwrap_or("Custom"),
+                self.s(154),
+                self.s(174),
+                self.s(254),
+                self.s(194),
+                self.fonts.mono_tiny,
+                if lm_on { p.rose } else { p.muted },
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            self.paint_switch(dc, self.s(262), self.s(176), lm_on);
+
+            let pw = 66;
+            let pgap = 5;
+            for (i, &prof) in LoudMicProfile::ALL.iter().enumerate() {
+                let bx = 20 + (i as i32) * (pw + pgap);
+                let active = lm_prof == Some(prof);
+                let hov = self.hover == HitZone::LoudMicProfileBtn(i);
+                let act_col = match prof {
+                    LoudMicProfile::Off => p.sky,
+                    LoudMicProfile::Broadcast => p.lime,
+                    LoudMicProfile::Punch => p.gold,
+                    LoudMicProfile::Overdrive => p.rose,
+                };
+                let bg = if active {
+                    act_col
+                } else if hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if active || hov { act_col } else { p.border };
+                self.paint_btn_box(dc, bx, 202, bx + pw, 226, bg, bdr, active);
+                draw_text(
+                    dc,
+                    prof.label(),
+                    self.s(bx),
+                    self.s(202),
+                    self.s(bx + pw),
+                    self.s(226),
+                    self.fonts.small,
+                    if active { p.on_accent } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- Card 2: 5 Interactive Loudness Stages (y = 240..396) ---
+        unsafe {
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(240),
+                self.s(308),
+                self.s(396),
+                self.s(p.card_r),
+                p.surface,
+                p.border,
+            );
+
+            let stages: [(&str, HitZone, bool, f32, String, COLORREF); 5] = [
+                (
+                    "MAXIMIZE",
+                    HitZone::LoudMaxToggle,
+                    lm_on && self.cfg.loud_maximizer,
+                    (self.cfg.loud_max_amount as f32) / 100.0,
+                    format!("{}%", self.cfg.loud_max_amount),
+                    p.rose,
+                ),
+                (
+                    "3B OTT",
+                    HitZone::LoudOttToggle,
+                    lm_on && self.cfg.loud_ott,
+                    (self.cfg.loud_ott_amount as f32) / 100.0,
+                    format!("{}%", self.cfg.loud_ott_amount),
+                    p.purple,
+                ),
+                (
+                    "3k PUNCH",
+                    HitZone::LoudPresToggle,
+                    lm_on && self.cfg.loud_presence,
+                    (self.cfg.loud_presence_db as f32) / (MAX_PRESENCE_DB as f32),
+                    format!("+{}dB", self.cfg.loud_presence_db),
+                    p.gold,
+                ),
+                (
+                    "TUBE SAT",
+                    HitZone::LoudSatToggle,
+                    lm_on && self.cfg.loud_saturator,
+                    (self.cfg.loud_sat_drive as f32) / 100.0,
+                    format!("{}%", self.cfg.loud_sat_drive),
+                    p.rose,
+                ),
+                (
+                    "MID PUSH",
+                    HitZone::LoudMidToggle,
+                    lm_on && self.cfg.loud_mid_boost,
+                    (self.cfg.loud_mid_boost_db as f32) / (MAX_MID_BOOST_DB as f32),
+                    format!("+{}dB", self.cfg.loud_mid_boost_db),
+                    p.sky,
+                ),
+            ];
+
+            for (idx, (lbl, tog_hz, on, frac, val_txt, col)) in stages.iter().enumerate() {
+                let ry = 247 + (idx as i32) * 29;
+                let hov = self.hover == *tog_hz;
+                let bg = if *on {
+                    *col
+                } else if hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if *on || hov { *col } else { p.border };
+                self.paint_btn_box(dc, 18, ry, 96, ry + 22, bg, bdr, *on);
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(18),
+                    self.s(ry),
+                    self.s(96),
+                    self.s(ry + 22),
+                    self.fonts.mono_tiny,
+                    if *on { p.on_accent } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                self.paint_slider_bar(
+                    dc,
+                    106,
+                    252,
+                    ry + 11,
+                    *frac,
+                    0.0,
+                    if *on { *col } else { p.subtle },
+                );
+
+                draw_text(
+                    dc,
+                    val_txt,
+                    self.s(256),
+                    self.s(ry),
+                    self.s(302),
+                    self.s(ry + 22),
+                    self.fonts.mono_tiny,
+                    if *on { p.bright } else { p.muted },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // --- Card 3: Raw Opus Output Stage + Pre-APM Bypass (y = 402..468) ---
+        unsafe {
+            let gbx = self.cfg.gate_boost_x;
+            fill_round_rect(
+                dc,
+                self.s(12),
+                self.s(402),
+                self.s(308),
+                self.s(468),
+                self.s(p.card_r),
+                p.surface,
+                if gbx > 1 { p.rose } else { p.border },
+            );
+            draw_text(
+                dc,
+                "Raw Opus Stage",
+                self.s(20),
+                self.s(406),
+                self.s(190),
+                self.s(426),
+                self.fonts.bold,
+                p.bright,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let apm_on = lm_on && self.cfg.loud_raw_apm;
+            let apm_hov = self.hover == HitZone::LoudRawApmToggle;
+            let apm_bg = if apm_on {
+                p.lime
+            } else if apm_hov {
+                p.hover
+            } else {
+                p.inset
+            };
+            let apm_bdr = if apm_on || apm_hov { p.lime } else { p.border };
+            self.paint_btn_box(dc, 212, 407, 300, 425, apm_bg, apm_bdr, apm_on);
+            draw_text(
+                dc,
+                if apm_on { "RAW APM ON" } else { "RAW APM" },
+                self.s(212),
+                self.s(407),
+                self.s(300),
+                self.s(425),
+                self.fonts.mono_tiny,
+                if apm_on { p.on_accent } else { p.muted },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            draw_text(
+                dc,
+                "Gate",
+                self.s(20),
+                self.s(434),
+                self.s(54),
+                self.s(458),
+                self.fonts.mono_tiny,
+                if gbx > 1 { p.rose } else { p.muted },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let gbw = 45;
+            let gbgap = 4;
+            for (i, (&mult, &lbl)) in GATE_BOOST_PRESETS
+                .iter()
+                .zip(GATE_BOOST_ALL_LABELS.iter())
+                .enumerate()
+            {
+                let bx = 58 + (i as i32) * (gbw + gbgap);
+                let active = gbx == mult;
+                let hov = self.hover == HitZone::LoudGatePreset(i);
+                let act_col = match mult {
+                    1 => p.sky,
+                    2 => p.lime,
+                    5 => p.gold,
+                    _ => p.rose,
+                };
+                let bg = if active {
+                    act_col
+                } else if hov {
+                    p.hover
+                } else {
+                    p.inset
+                };
+                let bdr = if active || hov { act_col } else { p.border };
+                self.paint_btn_box(dc, bx, 434, bx + gbw, 458, bg, bdr, active);
+                draw_text(
+                    dc,
+                    lbl,
+                    self.s(bx),
+                    self.s(434),
+                    self.s(bx + gbw),
+                    self.s(458),
+                    self.fonts.mono_tiny,
+                    if active { p.on_accent } else { p.text },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+    }
+
     unsafe fn paint_tab_codec(&self, dc: HDC) {
         let p = self.pal();
         // --- Voice Bitrate Card (y = 170..222) ---
@@ -4879,9 +5849,9 @@ impl UiState {
                 dc,
                 "by 99f9 · github.com/99f9",
                 self.s(12),
-                self.s(476),
+                self.s(474),
                 self.s(308),
-                self.s(494),
+                self.s(490),
                 if link_hovered {
                     self.fonts.bold_underline
                 } else {
@@ -4898,13 +5868,136 @@ impl UiState {
                     self.cfg.ui_theme.short_label()
                 ),
                 self.s(12),
-                self.s(494),
+                self.s(490),
                 self.s(308),
-                self.s(511),
+                self.s(505),
                 self.fonts.small,
                 p.subtle,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+
+            // Dynamic remote announcement strip (y = 510..540) — only rendered in Banner mode when active & not dismissed
+            if let Some(ann) = self
+                .visible_announcement()
+                .filter(|a| a.display == AnnouncementDisplay::Banner)
+            {
+                let act_hovered = self.hover == HitZone::AnnouncementAction;
+                let dis_hovered = self.hover == HitZone::AnnouncementDismiss;
+                let (accent, cta_ink) = match ann.level {
+                    AnnouncementLevel::Promo | AnnouncementLevel::Warn => {
+                        (p.gold, rgb(0x14, 0x11, 0x08))
+                    }
+                    AnnouncementLevel::Critical => (p.rose, COL_WHITE),
+                    AnnouncementLevel::Info => (p.sky, p.on_accent),
+                };
+                let banner_bg =
+                    mix_color(p.surface, accent, if act_hovered { 21 } else { 11 }, 100);
+                let banner_bdr = if act_hovered {
+                    accent
+                } else {
+                    mix_color(p.border, accent, 55, 100)
+                };
+                let banner_r = p.btn_r.clamp(4, 7);
+                fill_round_rect(
+                    dc,
+                    self.s(12),
+                    self.s(510),
+                    self.s(308),
+                    self.s(540),
+                    self.s(banner_r),
+                    banner_bg,
+                    banner_bdr,
+                );
+                // Left vertical accent bar
+                fill_round_rect(
+                    dc,
+                    self.s(16),
+                    self.s(516),
+                    self.s(19),
+                    self.s(534),
+                    self.s(2),
+                    accent,
+                    accent,
+                );
+
+                let text_right = match (ann.cta.is_some(), ann.dismissible) {
+                    (true, true) => 208,
+                    (true, false) => 220,
+                    (false, true) => 286,
+                    (false, false) => 302,
+                };
+                draw_text(
+                    dc,
+                    &ann.text,
+                    self.s(24),
+                    self.s(510),
+                    self.s(text_right),
+                    self.s(540),
+                    self.fonts.tiny,
+                    if act_hovered { p.bright } else { p.text },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+
+                if let Some(ref cta) = ann.cta {
+                    let (cta_l, cta_r) = if ann.dismissible {
+                        (211, 287)
+                    } else {
+                        (224, 303)
+                    };
+                    let cta_bg = if act_hovered {
+                        mix_color(accent, COL_WHITE, 22, 100)
+                    } else {
+                        accent
+                    };
+                    fill_round_rect(
+                        dc,
+                        self.s(cta_l),
+                        self.s(515),
+                        self.s(cta_r),
+                        self.s(535),
+                        self.s(p.btn_r.max(3)),
+                        cta_bg,
+                        cta_bg,
+                    );
+                    draw_text(
+                        dc,
+                        cta,
+                        self.s(cta_l),
+                        self.s(515),
+                        self.s(cta_r),
+                        self.s(535),
+                        self.fonts.mono_tiny,
+                        cta_ink,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+
+                if ann.dismissible {
+                    if dis_hovered {
+                        fill_round_rect(
+                            dc,
+                            self.s(290),
+                            self.s(516),
+                            self.s(305),
+                            self.s(534),
+                            self.s(3),
+                            p.hover,
+                            p.border,
+                        );
+                    }
+                    draw_text(
+                        dc,
+                        "×",
+                        self.s(290),
+                        self.s(515),
+                        self.s(305),
+                        self.s(535),
+                        self.fonts.bold,
+                        if dis_hovered { p.bright } else { p.muted },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
         }
     }
 
@@ -5343,6 +6436,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             if !state.is_minimized()
+                && !state.is_fullscreen_announcement()
                 && !((state.update_screen || state.is_critical_update())
                     && state.update_info.is_some())
             {
@@ -5387,6 +6481,55 @@ unsafe extern "system" fn wnd_proc(
                     } else if in_rect(lx, ly, 12, 344, 308, 366) {
                         state.cfg.eq_treble_db =
                             (state.cfg.eq_treble_db + dir as i8).clamp(MIN_EQ_DB, MAX_EQ_DB);
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    }
+                } else if state.tab == Tab::LoudMic {
+                    if in_rect(lx, ly, 12, 245, 308, 272) {
+                        state.cfg.loud_max_amount =
+                            (state.cfg.loud_max_amount as i16 + dir * 5).clamp(0, 100) as u8;
+                        if state.cfg.loud_max_amount > 0 {
+                            state.cfg.loudmic_enabled = true;
+                            state.cfg.loud_maximizer = true;
+                        }
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 274, 308, 301) {
+                        state.cfg.loud_ott_amount =
+                            (state.cfg.loud_ott_amount as i16 + dir * 5).clamp(0, 100) as u8;
+                        if state.cfg.loud_ott_amount > 0 {
+                            state.cfg.loudmic_enabled = true;
+                            state.cfg.loud_ott = true;
+                        }
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 303, 308, 330) {
+                        state.cfg.loud_presence_db = (state.cfg.loud_presence_db as i16 + dir)
+                            .clamp(0, MAX_PRESENCE_DB as i16)
+                            as u8;
+                        if state.cfg.loud_presence_db > 0 {
+                            state.cfg.loudmic_enabled = true;
+                            state.cfg.loud_presence = true;
+                        }
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 332, 308, 359) {
+                        state.cfg.loud_sat_drive =
+                            (state.cfg.loud_sat_drive as i16 + dir * 5).clamp(0, 100) as u8;
+                        if state.cfg.loud_sat_drive > 0 {
+                            state.cfg.loudmic_enabled = true;
+                            state.cfg.loud_saturator = true;
+                        }
+                        state.commit_config();
+                        unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
+                    } else if in_rect(lx, ly, 12, 361, 308, 388) {
+                        state.cfg.loud_mid_boost_db = (state.cfg.loud_mid_boost_db as i16 + dir)
+                            .clamp(0, MAX_MID_BOOST_DB as i16)
+                            as u8;
+                        if state.cfg.loud_mid_boost_db > 0 {
+                            state.cfg.loudmic_enabled = true;
+                            state.cfg.loud_mid_boost = true;
+                        }
                         state.commit_config();
                         unsafe { InvalidateRect(hwnd, core::ptr::null(), FALSE) };
                     }

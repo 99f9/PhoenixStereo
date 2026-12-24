@@ -21,7 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use phoenix_stereo_shared::{
-    calc_stolen_len, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
+    calc_stolen_len, normalize_gate_boost_x, parse_pe64_pdata, parse_pe64_text,
+    resolve_stereo_hooks_with_pdata,
     updater::{self, UpdateCheckResult},
     StereoConfig, UiTheme, MAX_GAIN_DB, MIN_GAIN_DB,
 };
@@ -166,6 +167,7 @@ fn load_saved_channel_filter(exe_dir: &Path) -> Option<ChannelFilter> {
 struct ConfigOverrides {
     bitrate_kbps: Option<u16>,
     gain_db: Option<i16>,
+    gate_boost_x: Option<u8>,
     cbr: Option<bool>,
     force_celt: Option<bool>,
     music_signal: Option<bool>,
@@ -191,6 +193,9 @@ impl ConfigOverrides {
         }
         if let Some(v) = self.gain_db {
             cfg.gain_db = v;
+        }
+        if let Some(v) = self.gate_boost_x {
+            cfg.gate_boost_x = v;
         }
         if let Some(v) = self.cbr {
             cfg.cbr = v;
@@ -294,6 +299,7 @@ fn print_help() {
          AUDIO OPTIONS:\n\
            --bitrate <auto|64-510> Voice call Opus bitrate in kbps, or 'auto' for Discord slider (default: 320)\n\
            --gain <dB>         Built-in mic volume boost/cut in dB (-12..=+30, default: 0)\n\
+           --gate-boost <1|2|5|10|20> Unclamped Opus float gate booster (1x, 2x, 5x, 10x, 20x; default: 1x)\n\
            --vbr               Use Constrained Opus VBR instead of forcing CBR\n\
            --no-celt           Do not force MODE_CELT_ONLY (let Opus pick SILK/Hybrid/CELT)\n\
            --no-music          Do not set OPUS_SIGNAL_MUSIC\n\
@@ -374,6 +380,16 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--vbr" => args.overrides.cbr = Some(false),
+            "--gate-boost" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--gate-boost requires 1, 2, 5, or 10".to_string())?;
+                let clean = val.trim().trim_end_matches(['x', 'X']);
+                let n: u8 = clean
+                    .parse()
+                    .map_err(|_| format!("invalid gate-boost '{val}' (expected 1, 2, 5, or 10)"))?;
+                args.overrides.gate_boost_x = Some(normalize_gate_boost_x(n));
+            }
             "--cbr" => args.overrides.cbr = Some(true),
             "--no-celt" => args.overrides.force_celt = Some(false),
             "--no-music" => args.overrides.music_signal = Some(false),
@@ -1123,9 +1139,10 @@ fn main() {
             format!("{} kbps", cfg.bitrate_kbps)
         };
         println!(
-            "  Audio          : stereo={} | bitrate={br_desc} | gain={:+} dB | cbr={} | celt={} | music={} | fb={} | c={} | {}b",
+            "  Audio          : stereo={} | bitrate={br_desc} | gain={:+} dB | gate={}x | cbr={} | celt={} | music={} | fb={} | c={} | {}b",
             if cfg.enabled { "ON" } else { "OFF" },
             cfg.gain_db,
+            normalize_gate_boost_x(cfg.gate_boost_x),
             cfg.cbr,
             cfg.force_celt,
             cfg.music_signal,

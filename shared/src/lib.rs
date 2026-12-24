@@ -1023,6 +1023,138 @@ pub const MAX_EQ_DB: i8 = 12;
 pub const GATE_OFF_DB: i16 = -60;
 pub const MAX_GATE_DB: i16 = -15;
 pub const MAX_HAAS_MS: u8 = 20;
+pub const MAX_PRESENCE_DB: u8 = 12;
+pub const MAX_MID_BOOST_DB: u8 = 12;
+/// Unclamped Opus float gate-booster multiplier presets (`1x`, `2x`, `5x`, `10x`, `20x`).
+pub const GATE_BOOST_PRESETS: [u8; 5] = [1, 2, 5, 10, 20];
+/// Compact 4-button subset for Main tab (`1x`, `2x`, `5x`, `10x`).
+pub const GATE_BOOST_MAIN_PRESETS: [u8; 4] = [1, 2, 5, 10];
+
+#[inline]
+pub fn normalize_gate_boost_x(v: u8) -> u8 {
+    match v {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4..=7 => 5,
+        8..=14 => 10,
+        _ => 20,
+    }
+}
+
+/// Dedicated 1-click profiles for the LoudMic tab (only modifies LoudMic settings,
+/// never touches Main/DSP tab EQ, stereo width, balance, Haas, or noise gate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoudMicProfile {
+    Off,
+    Broadcast,
+    Punch,
+    Overdrive,
+}
+
+impl LoudMicProfile {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Broadcast, Self::Punch, Self::Overdrive];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Broadcast => "Broadcast",
+            Self::Punch => "Punch",
+            Self::Overdrive => "Overdrive",
+        }
+    }
+
+    pub fn apply_to(self, cfg: &mut StereoConfig) {
+        match self {
+            Self::Off => {
+                cfg.loudmic_enabled = false;
+                cfg.loud_maximizer = true;
+                cfg.loud_max_amount = 65;
+                cfg.loud_ott = true;
+                cfg.loud_ott_amount = 50;
+                cfg.loud_presence = true;
+                cfg.loud_presence_db = 5;
+                cfg.loud_saturator = true;
+                cfg.loud_sat_drive = 35;
+                cfg.loud_mid_boost = false;
+                cfg.loud_mid_boost_db = 3;
+                cfg.loud_raw_apm = true;
+                cfg.gate_boost_x = 1;
+            }
+            Self::Broadcast => {
+                cfg.loudmic_enabled = true;
+                cfg.loud_maximizer = true;
+                cfg.loud_max_amount = 65;
+                cfg.loud_ott = true;
+                cfg.loud_ott_amount = 50;
+                cfg.loud_presence = true;
+                cfg.loud_presence_db = 5;
+                cfg.loud_saturator = true;
+                cfg.loud_sat_drive = 25;
+                cfg.loud_mid_boost = true;
+                cfg.loud_mid_boost_db = 2;
+                cfg.loud_raw_apm = true;
+                cfg.gate_boost_x = 1;
+            }
+            Self::Punch => {
+                cfg.loudmic_enabled = true;
+                cfg.loud_maximizer = true;
+                cfg.loud_max_amount = 85;
+                cfg.loud_ott = true;
+                cfg.loud_ott_amount = 75;
+                cfg.loud_presence = true;
+                cfg.loud_presence_db = 7;
+                cfg.loud_saturator = true;
+                cfg.loud_sat_drive = 60;
+                cfg.loud_mid_boost = true;
+                cfg.loud_mid_boost_db = 4;
+                cfg.loud_raw_apm = true;
+                cfg.gate_boost_x = 5;
+            }
+            Self::Overdrive => {
+                cfg.loudmic_enabled = true;
+                cfg.loud_maximizer = true;
+                cfg.loud_max_amount = 100;
+                cfg.loud_ott = true;
+                cfg.loud_ott_amount = 90;
+                cfg.loud_presence = true;
+                cfg.loud_presence_db = 9;
+                cfg.loud_saturator = true;
+                cfg.loud_sat_drive = 100;
+                cfg.loud_mid_boost = true;
+                cfg.loud_mid_boost_db = 6;
+                cfg.loud_raw_apm = true;
+                cfg.gate_boost_x = 10;
+            }
+        }
+    }
+
+    pub fn detect(cfg: &StereoConfig) -> Option<Self> {
+        if !cfg.loudmic_enabled && cfg.gate_boost_x <= 1 {
+            return Some(Self::Off);
+        }
+        for p in [Self::Broadcast, Self::Punch, Self::Overdrive] {
+            let mut probe = cfg.clone();
+            p.apply_to(&mut probe);
+            if probe.loudmic_enabled == cfg.loudmic_enabled
+                && probe.loud_maximizer == cfg.loud_maximizer
+                && probe.loud_max_amount == cfg.loud_max_amount
+                && probe.loud_ott == cfg.loud_ott
+                && probe.loud_ott_amount == cfg.loud_ott_amount
+                && probe.loud_presence == cfg.loud_presence
+                && probe.loud_presence_db == cfg.loud_presence_db
+                && probe.loud_saturator == cfg.loud_saturator
+                && probe.loud_sat_drive == cfg.loud_sat_drive
+                && probe.loud_mid_boost == cfg.loud_mid_boost
+                && probe.loud_mid_boost_db == cfg.loud_mid_boost_db
+                && probe.loud_raw_apm == cfg.loud_raw_apm
+                && probe.gate_boost_x == cfg.gate_boost_x
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
 
 /// Built-in 1-click DSP profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1074,6 +1206,7 @@ impl AudioProfile {
                 cfg.gate_db = GATE_OFF_DB;
                 cfg.compressor = false;
                 cfg.hard_clip = false;
+                cfg.gate_boost_x = 1;
             }
             Self::Vocal => {
                 cfg.gain_db = 3;
@@ -1088,6 +1221,7 @@ impl AudioProfile {
                 cfg.gate_db = -42;
                 cfg.compressor = true;
                 cfg.hard_clip = false;
+                cfg.gate_boost_x = 1;
             }
             Self::Music => {
                 cfg.gain_db = 0;
@@ -1102,6 +1236,7 @@ impl AudioProfile {
                 cfg.gate_db = GATE_OFF_DB;
                 cfg.compressor = false;
                 cfg.hard_clip = false;
+                cfg.gate_boost_x = 1;
             }
             Self::Boost => {
                 cfg.gain_db = 18;
@@ -1116,6 +1251,7 @@ impl AudioProfile {
                 cfg.gate_db = GATE_OFF_DB;
                 cfg.compressor = true;
                 cfg.hard_clip = true;
+                cfg.gate_boost_x = 1;
             }
         }
     }
@@ -1136,6 +1272,7 @@ impl AudioProfile {
                 && probe.gate_db == cfg.gate_db
                 && probe.compressor == cfg.compressor
                 && probe.hard_clip == cfg.hard_clip
+                && probe.gate_boost_x == cfg.gate_boost_x
             {
                 return Some(p);
             }
@@ -1276,6 +1413,32 @@ pub struct StereoConfig {
     pub compressor: bool,
     /// Limiter mode: false = smooth soft tanh limiter, true = hard-clip overdrive.
     pub hard_clip: bool,
+    /// Unclamped Opus float gate-boost multiplier (`1`, `2`, `5`, `10`, or `20`; default `1`).
+    pub gate_boost_x: u8,
+    /// Master enable for the dedicated LoudMic processing engine.
+    pub loudmic_enabled: bool,
+    /// Fast brickwall loudness maximizer (crest-factor crushing + upward lift).
+    pub loud_maximizer: bool,
+    /// Maximizer drive/intensity (`0..=100%`).
+    pub loud_max_amount: u8,
+    /// 3-band OTT multi-band compressor (Low <200 Hz · Mid 200-3k · High >3k).
+    pub loud_ott: bool,
+    /// 3-band OTT wet/depth (`0..=100%`).
+    pub loud_ott_amount: u8,
+    /// Tight 110 Hz HPF + Fletcher-Munson 3.2 kHz vocal presence boost.
+    pub loud_presence: bool,
+    /// 3.2 kHz presence boost in dB (`0..=12`).
+    pub loud_presence_db: u8,
+    /// Asymmetric soft-tube harmonic saturator before limiting.
+    pub loud_saturator: bool,
+    /// Harmonic saturation drive (`0..=100%`).
+    pub loud_sat_drive: u8,
+    /// Independent Mid-channel center punch boost (preserves Side stereo width).
+    pub loud_mid_boost: bool,
+    /// Mid-channel boost in dB (`0..=12`).
+    pub loud_mid_boost_db: u8,
+    /// Raw pre-APM bypass (restores raw capture PCM so Discord APM/AGC never ducks loudness).
+    pub loud_raw_apm: bool,
     /// Force Constant Bitrate (`OPUS_SET_VBR = 0`).
     pub cbr: bool,
     /// Force CELT-only mode (`OPUS_SET_FORCE_MODE = 1002`).
@@ -1307,6 +1470,8 @@ pub struct StereoConfig {
     /// Dock offset relative to Discord Phoenix client bottom-left (pixels at 96 DPI).
     pub ui_offset_x: i32,
     pub ui_offset_y: i32,
+    /// Last dismissed remote announcement ID (persisted so dismissed banners stay hidden until ID changes).
+    pub dismissed_announcement_id: String,
     /// Log periodic per-frame PCM/Opus diagnostics every ~3s.
     pub verbose_stats: bool,
 }
@@ -1329,6 +1494,19 @@ impl Default for StereoConfig {
             gate_db: GATE_OFF_DB,
             compressor: false,
             hard_clip: false,
+            gate_boost_x: 1,
+            loudmic_enabled: false,
+            loud_maximizer: true,
+            loud_max_amount: 65,
+            loud_ott: true,
+            loud_ott_amount: 50,
+            loud_presence: true,
+            loud_presence_db: 5,
+            loud_saturator: true,
+            loud_sat_drive: 35,
+            loud_mid_boost: false,
+            loud_mid_boost_db: 3,
+            loud_raw_apm: true,
             cbr: true,
             force_celt: true,
             music_signal: true,
@@ -1345,6 +1523,7 @@ impl Default for StereoConfig {
             ui_theme: UiTheme::Mana,
             ui_offset_x: 12,
             ui_offset_y: 86,
+            dismissed_announcement_id: String::new(),
             verbose_stats: false,
         }
     }
@@ -1370,6 +1549,19 @@ impl StereoConfig {
              gate_db={}\n\
              compressor={}\n\
              hard_clip={}\n\
+             gate_boost_x={}\n\
+             loudmic_enabled={}\n\
+             loud_maximizer={}\n\
+             loud_max_amount={}\n\
+             loud_ott={}\n\
+             loud_ott_amount={}\n\
+             loud_presence={}\n\
+             loud_presence_db={}\n\
+             loud_saturator={}\n\
+             loud_sat_drive={}\n\
+             loud_mid_boost={}\n\
+             loud_mid_boost_db={}\n\
+             loud_raw_apm={}\n\
              cbr={}\n\
              force_celt={}\n\
              music_signal={}\n\
@@ -1386,6 +1578,7 @@ impl StereoConfig {
              ui_theme={}\n\
              ui_offset_x={}\n\
              ui_offset_y={}\n\
+             dismissed_announcement_id={}\n\
              verbose_stats={}\n",
             self.enabled,
             if self.bitrate_kbps == 0 {
@@ -1406,6 +1599,19 @@ impl StereoConfig {
             self.gate_db.clamp(GATE_OFF_DB, MAX_GATE_DB),
             self.compressor,
             self.hard_clip,
+            normalize_gate_boost_x(self.gate_boost_x),
+            self.loudmic_enabled,
+            self.loud_maximizer,
+            self.loud_max_amount.min(100),
+            self.loud_ott,
+            self.loud_ott_amount.min(100),
+            self.loud_presence,
+            self.loud_presence_db.min(MAX_PRESENCE_DB),
+            self.loud_saturator,
+            self.loud_sat_drive.min(100),
+            self.loud_mid_boost,
+            self.loud_mid_boost_db.min(MAX_MID_BOOST_DB),
+            self.loud_raw_apm,
             self.cbr,
             self.force_celt,
             self.music_signal,
@@ -1422,6 +1628,7 @@ impl StereoConfig {
             self.ui_theme.as_key(),
             self.ui_offset_x,
             self.ui_offset_y,
+            self.dismissed_announcement_id.trim(),
             self.verbose_stats,
         )
     }
@@ -1500,6 +1707,44 @@ impl StereoConfig {
                     }
                     "compressor" => cfg.compressor = as_bool,
                     "hard_clip" => cfg.hard_clip = as_bool,
+                    "gate_boost_x" => {
+                        let clean = val.trim_end_matches(['x', 'X']);
+                        if let Ok(n) = clean.parse::<u8>() {
+                            cfg.gate_boost_x = normalize_gate_boost_x(n);
+                        }
+                    }
+                    "loudmic_enabled" => cfg.loudmic_enabled = as_bool,
+                    "loud_maximizer" => cfg.loud_maximizer = as_bool,
+                    "loud_max_amount" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.loud_max_amount = n.min(100);
+                        }
+                    }
+                    "loud_ott" => cfg.loud_ott = as_bool,
+                    "loud_ott_amount" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.loud_ott_amount = n.min(100);
+                        }
+                    }
+                    "loud_presence" => cfg.loud_presence = as_bool,
+                    "loud_presence_db" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.loud_presence_db = n.min(MAX_PRESENCE_DB);
+                        }
+                    }
+                    "loud_saturator" => cfg.loud_saturator = as_bool,
+                    "loud_sat_drive" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.loud_sat_drive = n.min(100);
+                        }
+                    }
+                    "loud_mid_boost" => cfg.loud_mid_boost = as_bool,
+                    "loud_mid_boost_db" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.loud_mid_boost_db = n.min(MAX_MID_BOOST_DB);
+                        }
+                    }
+                    "loud_raw_apm" => cfg.loud_raw_apm = as_bool,
                     "cbr" => cfg.cbr = as_bool,
                     "force_celt" => cfg.force_celt = as_bool,
                     "music_signal" => cfg.music_signal = as_bool,
@@ -1539,6 +1784,9 @@ impl StereoConfig {
                         if let Ok(n) = val.parse::<i32>() {
                             cfg.ui_offset_y = n;
                         }
+                    }
+                    "dismissed_announcement_id" => {
+                        cfg.dismissed_announcement_id = val.chars().take(64).collect();
                     }
                     "verbose_stats" => cfg.verbose_stats = as_bool,
                     _ => {}
@@ -1764,6 +2012,19 @@ mod tests {
             gate_db: -42,
             compressor: true,
             hard_clip: true,
+            gate_boost_x: 5,
+            loudmic_enabled: true,
+            loud_maximizer: true,
+            loud_max_amount: 80,
+            loud_ott: true,
+            loud_ott_amount: 70,
+            loud_presence: true,
+            loud_presence_db: 7,
+            loud_saturator: true,
+            loud_sat_drive: 55,
+            loud_mid_boost: true,
+            loud_mid_boost_db: 4,
+            loud_raw_apm: true,
             cbr: false,
             force_celt: true,
             music_signal: false,
@@ -1780,6 +2041,7 @@ mod tests {
             ui_theme: UiTheme::AnalogRotary,
             ui_offset_x: 42,
             ui_offset_y: 120,
+            dismissed_announcement_id: "2026-12-24-01".to_string(),
             verbose_stats: true,
         };
         let parsed = StereoConfig::from_ini(&cfg.to_ini());
@@ -1790,6 +2052,15 @@ mod tests {
         assert_eq!(AudioProfile::detect(&prof_cfg), Some(AudioProfile::Vocal));
         prof_cfg.swap_lr = true;
         assert_eq!(AudioProfile::detect(&prof_cfg), None);
+
+        // LoudMic profiles only touch LoudMic fields (never overwrite Main/DSP EQ or width)
+        prof_cfg.eq_bass_db = 7;
+        prof_cfg.stereo_width = 145;
+        LoudMicProfile::Punch.apply_to(&mut prof_cfg);
+        assert_eq!(LoudMicProfile::detect(&prof_cfg), Some(LoudMicProfile::Punch));
+        assert_eq!(prof_cfg.eq_bass_db, 7);
+        assert_eq!(prof_cfg.stereo_width, 145);
+        assert_eq!(prof_cfg.gate_boost_x, 5);
     }
 
     #[test]

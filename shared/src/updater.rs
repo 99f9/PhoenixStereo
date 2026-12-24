@@ -1253,6 +1253,215 @@ pub fn launch_staged_update_installer(install_dir: &Path) -> Result<(), String> 
     apply_staged_update(install_dir, true).map(|_| ())
 }
 
+// ---------------------------------------------------------------------------
+// Remote Dynamic Announcements (Zero-VPS GitHub Gist JSON, 1h poll)
+// ---------------------------------------------------------------------------
+
+pub const ANNOUNCEMENT_GIST_HOST: &str = "gist.githubusercontent.com";
+pub const ANNOUNCEMENT_GIST_PATH: &str =
+    "/99f9/088bb6dd97f826abacafb9503e18d285/raw/announcement.json";
+pub const ANNOUNCEMENT_POLL_INTERVAL_SECS: u64 = 3600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnouncementLevel {
+    Info,
+    Promo,
+    Warn,
+    Critical,
+}
+
+impl AnnouncementLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Promo => "promo",
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnouncementDisplay {
+    /// Compact 30 px strip at the bottom of the overlay UI (`"banner"`, default).
+    Banner,
+    /// Full-window non-skippable announcement screen taking over the entire overlay UI (`"fullscreen"`).
+    Fullscreen,
+}
+
+impl AnnouncementDisplay {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Banner => "banner",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnouncementInfo {
+    pub id: String,
+    pub display: AnnouncementDisplay,
+    pub level: AnnouncementLevel,
+    pub title: Option<String>,
+    pub text: String,
+    pub cta: Option<String>,
+    pub url: Option<String>,
+    pub dismissible: bool,
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let after_key = search_from + rel + needle.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if let Some(tail) = val.strip_prefix("true") {
+                if tail
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(true)
+                {
+                    return Some(true);
+                }
+            } else if let Some(tail) = val.strip_prefix("false") {
+                if tail
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(true)
+                {
+                    return Some(false);
+                }
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > max_chars {
+        let mut s: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
+    } else {
+        collapsed
+    }
+}
+
+fn edition_matches(edition_field: Option<&str>, current_edition: &str) -> bool {
+    let Some(raw) = edition_field else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    trimmed.split([',', '|', ' ']).any(|tok| {
+        let t = tok.trim();
+        !t.is_empty() && (t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case(current_edition))
+    })
+}
+
+/// Parses a remote `announcement.json` payload for `current_edition` (`"standard"` or `"gate"`).
+/// Returns `None` when disabled, targeting another edition, or missing required `id`/`text`.
+pub fn parse_announcement_json(json: &str, current_edition: &str) -> Option<AnnouncementInfo> {
+    if !extract_json_bool(json, "enabled").unwrap_or(false) {
+        return None;
+    }
+    let edition = extract_json_string(json, "edition");
+    if !edition_matches(edition.as_deref(), current_edition) {
+        return None;
+    }
+    let id = sanitize_single_line(&extract_json_string(json, "id")?, 64);
+    if id.is_empty() {
+        return None;
+    }
+    let display = match extract_json_string(json, "display")
+        .as_deref()
+        .unwrap_or("banner")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fullscreen" | "full" | "screen" | "modal" | "blocking" => AnnouncementDisplay::Fullscreen,
+        _ => AnnouncementDisplay::Banner,
+    };
+    let title = extract_json_string(json, "title")
+        .map(|s| sanitize_single_line(&s, 48))
+        .filter(|s| !s.is_empty());
+    let text = sanitize_single_line(&extract_json_string(json, "text")?, 280);
+    if text.is_empty() {
+        return None;
+    }
+    let level = match extract_json_string(json, "level")
+        .as_deref()
+        .unwrap_or("info")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "promo" | "gold" | "ad" => AnnouncementLevel::Promo,
+        "warn" | "warning" => AnnouncementLevel::Warn,
+        "critical" | "alert" | "error" => AnnouncementLevel::Critical,
+        _ => AnnouncementLevel::Info,
+    };
+    let cta = extract_json_string(json, "cta")
+        .map(|s| sanitize_single_line(&s, 28))
+        .filter(|s| !s.is_empty());
+    let url = extract_json_string(json, "url")
+        .map(|s| s.trim().to_string())
+        .filter(|u| {
+            u.starts_with("https://")
+                && u.len() <= 256
+                && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+        });
+    // Defaults to non-skippable for Fullscreen or Critical unless JSON explicitly sets `dismissible`.
+    let dismissible = extract_json_bool(json, "dismissible")
+        .unwrap_or(display != AnnouncementDisplay::Fullscreen && level != AnnouncementLevel::Critical);
+
+    Some(AnnouncementInfo {
+        id,
+        display,
+        level,
+        title,
+        text,
+        cta,
+        url,
+        dismissible,
+    })
+}
+
+/// Fetches and parses the remote Gist `announcement.json` over HTTPS via WinHTTP.
+#[cfg(windows)]
+pub fn fetch_announcement(current_edition: &str) -> Result<Option<AnnouncementInfo>, String> {
+    let resp = https_get(
+        ANNOUNCEMENT_GIST_HOST,
+        ANNOUNCEMENT_GIST_PATH,
+        Some("Accept: application/json\r\nCache-Control: no-cache\r\n"),
+        true,
+        true,
+    )?;
+    if resp.status != 200 {
+        return Err(format!("Announcement HTTP {}", resp.status));
+    }
+    Ok(parse_announcement_json(&resp.body, current_edition))
+}
+
+#[cfg(not(windows))]
+pub fn fetch_announcement(_current_edition: &str) -> Result<Option<AnnouncementInfo>, String> {
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1400,5 +1609,52 @@ mod tests {
         assert!(!pdir.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn announcement_json_parsing_and_filtering() {
+        let live_sample = r#"{
+            "id": "2026-12-24-01",
+            "enabled": true,
+            "edition": "all",
+            "level": "promo",
+            "text": "Wanna be the LOUDEST on dc ?",
+            "cta": "Join .gg/vno",
+            "url": "https://discord.gg/vno",
+            "dismissible": true
+        }"#;
+        let ann = parse_announcement_json(live_sample, "standard").unwrap();
+        assert_eq!(ann.id, "2026-12-24-01");
+        assert_eq!(ann.display, AnnouncementDisplay::Banner);
+        assert_eq!(ann.level, AnnouncementLevel::Promo);
+        assert_eq!(ann.title, None);
+        assert_eq!(ann.text, "Wanna be the LOUDEST on dc ?");
+        assert_eq!(ann.cta.as_deref(), Some("Join .gg/vno"));
+        assert_eq!(ann.url.as_deref(), Some("https://discord.gg/vno"));
+        assert!(ann.dismissible);
+
+        // Fullscreen mode defaults to non-skippable when `dismissible` is omitted, and honors explicit `dismissible: true`
+        let fs_locked = r#"{"id":"fs1","enabled":true,"display":"fullscreen","level":"critical","title":"MAINTENANCE","text":"Please join discord.gg/vno for the new build.","cta":"Join .gg/vno","url":"https://discord.gg/vno"}"#;
+        let fs_ann = parse_announcement_json(fs_locked, "standard").unwrap();
+        assert_eq!(fs_ann.display, AnnouncementDisplay::Fullscreen);
+        assert_eq!(fs_ann.title.as_deref(), Some("MAINTENANCE"));
+        assert!(!fs_ann.dismissible);
+
+        let fs_skip = r#"{"id":"fs2","enabled":true,"display":"fullscreen","level":"ad","text":"need the LOUDEST configs ?","cta":"Join .gg/ux","url":"https://discord.gg/ux","dismissible":true}"#;
+        let fs_skip_ann = parse_announcement_json(fs_skip, "gate").unwrap();
+        assert_eq!(fs_skip_ann.display, AnnouncementDisplay::Fullscreen);
+        assert_eq!(fs_skip_ann.level, AnnouncementLevel::Promo);
+        assert!(fs_skip_ann.dismissible);
+
+        // Edition filtering
+        let gate_only = r#"{"id":"g1","enabled":true,"edition":"gate","level":"warn","text":"Gate tip","url":"javascript:alert(1)"}"#;
+        assert!(parse_announcement_json(gate_only, "standard").is_none());
+        let g = parse_announcement_json(gate_only, "gate").unwrap();
+        assert_eq!(g.level, AnnouncementLevel::Warn);
+        assert_eq!(g.url, None); // Non-HTTPS rejected
+
+        // Disabled returns None
+        let off = r#"{"id":"x1","enabled":false,"text":"Hidden"}"#;
+        assert!(parse_announcement_json(off, "standard").is_none());
     }
 }

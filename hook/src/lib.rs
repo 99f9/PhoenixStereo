@@ -31,7 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_stereo_shared::{
     calc_stolen_len, opus, parse_pe64_pdata, parse_pe64_text, resolve_stereo_hooks_with_pdata,
-    updater::{self, UpdateCheckResult, UpdateImportance, UpdateInfo},
+    updater::{self, AnnouncementInfo, UpdateCheckResult, UpdateImportance, UpdateInfo},
     ResolvedStereo, StereoConfig,
 };
 use trampoline::InlineHook;
@@ -264,6 +264,11 @@ static UPDATE_STAGED_READY: AtomicBool = AtomicBool::new(false);
 static UPDATE_INSTALLED: AtomicBool = AtomicBool::new(false);
 static UPDATE_FAILED: AtomicBool = AtomicBool::new(false);
 
+const ANNOUNCEMENT_EDITION: &str = "standard";
+static ANNOUNCEMENT_INFO: OnceLock<Mutex<Option<AnnouncementInfo>>> = OnceLock::new();
+static ANNOUNCEMENT_GEN: AtomicU64 = AtomicU64::new(0);
+static ANNOUNCEMENT_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+
 // Lock-free tracker of stereo (2-channel) OpusEncoder* pointers + per-encoder applied config
 // generation so ctl overrides never touch unrelated 1-channel encoders and multiple concurrent
 // encoders each receive live mid-call config updates independently.
@@ -430,6 +435,7 @@ fn publish_hot_config(cfg: &StereoConfig) {
     HOT_CFG.store(HotConfig::pack(cfg), Ordering::Release);
     GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
     dsp::HotDspConfig::store_from(cfg);
+    dsp::HotLoudMicConfig::store_from(cfg);
 }
 
 /// Reloads `phoenix_stereo.ini` only when its modification timestamp has changed on disk
@@ -482,9 +488,10 @@ pub(crate) fn get_config() -> StereoConfig {
     StereoConfig::default()
 }
 
-/// Lock-free live DSP preview while dragging Gain / Width / Balance / EQ sliders (zero disk I/O).
+/// Lock-free live DSP preview while dragging Gain / Width / Balance / EQ / LoudMic sliders (zero disk I/O).
 pub(crate) fn apply_dsp_live(cfg: &StereoConfig) {
     dsp::HotDspConfig::store_from(cfg);
+    dsp::HotLoudMicConfig::store_from(cfg);
     GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
     if let Some(lock) = CONFIG_CACHE.get() {
         if let Ok(mut guard) = lock.lock() {
@@ -584,6 +591,86 @@ pub(crate) fn available_update() -> Option<UpdateInfo> {
     } else {
         None
     }
+}
+
+pub(crate) fn announcement_generation() -> u64 {
+    ANNOUNCEMENT_GEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn current_announcement() -> Option<AnnouncementInfo> {
+    ANNOUNCEMENT_INFO
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+fn start_announcement_poller() {
+    if ANNOUNCEMENT_POLLER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        let h = CreateThread(
+            core::ptr::null_mut(),
+            0,
+            announcement_poll_thread,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        if !h.is_null() {
+            CloseHandle(h);
+        } else {
+            ANNOUNCEMENT_POLLER_STARTED.store(false, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "system" fn announcement_poll_thread(_param: *mut c_void) -> DWORD {
+    // Brief startup delay so audio hook installation stays top priority.
+    unsafe { Sleep(1500) };
+    let lock = ANNOUNCEMENT_INFO.get_or_init(|| Mutex::new(None));
+
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            break;
+        }
+        match updater::fetch_announcement(ANNOUNCEMENT_EDITION) {
+            Ok(next) => {
+                let mut changed = false;
+                if let Ok(mut guard) = lock.lock() {
+                    if *guard != next {
+                        *guard = next.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    ANNOUNCEMENT_GEN.fetch_add(1, Ordering::Release);
+                    if let Some(ref ann) = next {
+                        log_line(&format!(
+                            "Remote announcement active: id={} display={} level={} text=\"{}\"",
+                            ann.id,
+                            ann.display.as_str(),
+                            ann.level.as_str(),
+                            ann.text
+                        ));
+                    } else {
+                        log_line("Remote announcement cleared/disabled.");
+                    }
+                }
+            }
+            Err(e) => {
+                log_line(&format!("Remote announcement poll skipped: {e}"));
+            }
+        }
+
+        // Poll every 1 hour, waking every 1s to honor DLL shutdown cleanly.
+        for _ in 0..updater::ANNOUNCEMENT_POLL_INTERVAL_SECS {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                return 0;
+            }
+            unsafe { Sleep(1000) };
+        }
+    }
+    0
 }
 
 pub(crate) fn trigger_update_check_async() {
@@ -1346,7 +1433,8 @@ unsafe extern "C" fn detour_apm_process_capture(
 
     let frame_idx = APM_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut raw_stereo = [0.0f32; 1920];
-    let guard_stereo = hot.apm_stereo_guard && is_stereo_buf;
+    let raw_apm_bypass = dsp::HotLoudMicConfig::raw_apm_active() && is_stereo_buf;
+    let guard_stereo = (hot.apm_stereo_guard || raw_apm_bypass) && is_stereo_buf;
     let mut in_metrics = (0.0f32, 0.0f32, 0.0f32);
 
     if guard_stereo {
@@ -1363,12 +1451,13 @@ unsafe extern "C" fn detour_apm_process_capture(
     if guard_stereo {
         let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
         out_metrics = stereo_metrics(out_slice);
-        // If input had real L/R stereo separation and APM/Krisp collapsed it to dual-mono
-        // while keeping the audio unmuted (above silence gate), restore the true stereo PCM.
-        if in_metrics.2 > 1e-5
-            && out_metrics.2 < in_metrics.2 * 0.05
-            && (out_metrics.0 > 1e-5 || out_metrics.1 > 1e-5)
-        {
+        // If LoudMic Raw Pre-APM Bypass is enabled (while audio is unmuted), restore raw capture
+        // PCM directly so Discord's APM/AGC never ducks loudness; otherwise restore only when
+        // APM/Krisp collapses real L/R stereo separation into dual-mono.
+        let unmuted = out_metrics.0 > 1e-5 || out_metrics.1 > 1e-5;
+        let stereo_collapsed =
+            in_metrics.2 > 1e-5 && out_metrics.2 < in_metrics.2 * 0.05 && unmuted;
+        if (raw_apm_bypass && unmuted) || stereo_collapsed {
             out_slice.copy_from_slice(&raw_stereo[..samples_len]);
             restored = true;
             APM_RESTORED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2039,6 +2128,7 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> DWORD {
     }
 
     trigger_update_check_async();
+    start_announcement_poller();
 
     let Some((mod_label, base, text_rva, text_len, resolved)) = (unsafe { locate_audio_module() }) else {
         if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && !HOOK_CONFLICT.load(Ordering::Acquire) {
