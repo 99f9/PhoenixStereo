@@ -10,11 +10,15 @@
 //!   7. Smooth ramped dB Gain Booster (-12..+30 dB) + Soft Limiter or Hard Clip Overdrive
 
 use core::f32::consts::PI;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use phoenix_stereo_shared::{
-    normalize_gate_boost_x, StereoConfig, GATE_OFF_DB, MAX_EQ_DB, MAX_HAAS_MS, MAX_MID_BOOST_DB,
-    MAX_PRESENCE_DB, MIN_EQ_DB,
+    normalize_gate_boost_x, PanipulatorMode, StereoConfig, GATE_OFF_DB, MAX_BASIQ_DB,
+    MAX_CLEANGATE_RANGE_DB, MAX_CLEANGATE_REL_MS, MAX_CLEANGATE_THRESH_DB, MAX_CRYSTAL_KHZ,
+    MAX_EQ_DB, MAX_HAAS_MS, MAX_LOVEND_HZ, MAX_LOVEND_OUT, MAX_MID_BOOST_DB, MAX_PITCH_CENTS,
+    MAX_PITCH_SEMI, MAX_PRESENCE_DB, MAX_WIDER_HAAS_MS, MAX_WIDER_PCT, MIN_BASIQ_DB,
+    MIN_CLEANGATE_RANGE_DB, MIN_CLEANGATE_REL_MS, MIN_CLEANGATE_THRESH_DB, MIN_CRYSTAL_KHZ,
+    MIN_EQ_DB, MIN_LOVEND_HZ, MIN_PITCH_CENTS, MIN_PITCH_SEMI,
 };
 
 const SAMPLE_RATE: f32 = 48_000.0;
@@ -154,6 +158,7 @@ impl HotDspConfig {
             || self.hard_clip
             || self.gate_boost_x > 1
             || HotLoudMicConfig::load().is_active()
+            || HotPluginsConfig::load().is_active()
     }
 }
 
@@ -167,11 +172,13 @@ pub struct HotLoudMicConfig {
     pub saturator: bool,
     pub mid_boost: bool,
     pub raw_apm: bool,
+    pub ear_focus: bool,
     pub max_amount: u8,
     pub ott_amount: u8,
     pub presence_db: u8,
     pub sat_drive: u8,
     pub mid_boost_db: u8,
+    pub ear_focus_amt: u8,
 }
 
 const HOT_LOUDMIC_INIT_BIT: u64 = 1u64 << 63;
@@ -187,11 +194,13 @@ impl HotLoudMicConfig {
         if cfg.loud_saturator { bits |= 1 << 4; }
         if cfg.loud_mid_boost { bits |= 1 << 5; }
         if cfg.loud_raw_apm { bits |= 1 << 6; }
+        if cfg.loud_ear_focus { bits |= 1 << 7; }
         bits |= ((cfg.loud_max_amount.min(100) as u64) & 0x7F) << 8;
         bits |= ((cfg.loud_ott_amount.min(100) as u64) & 0x7F) << 15;
         bits |= ((cfg.loud_presence_db.min(MAX_PRESENCE_DB) as u64) & 0x0F) << 22;
         bits |= ((cfg.loud_sat_drive.min(100) as u64) & 0x7F) << 26;
         bits |= ((cfg.loud_mid_boost_db.min(MAX_MID_BOOST_DB) as u64) & 0x0F) << 33;
+        bits |= ((cfg.loud_ear_focus_amt.min(100) as u64) & 0x7F) << 37;
         bits
     }
 
@@ -224,11 +233,13 @@ impl HotLoudMicConfig {
             saturator: (bits & (1 << 4)) != 0,
             mid_boost: (bits & (1 << 5)) != 0,
             raw_apm: (bits & (1 << 6)) != 0,
+            ear_focus: (bits & (1 << 7)) != 0,
             max_amount: (((bits >> 8) & 0x7F) as u8).min(100),
             ott_amount: (((bits >> 15) & 0x7F) as u8).min(100),
             presence_db: (((bits >> 22) & 0x0F) as u8).min(MAX_PRESENCE_DB),
             sat_drive: (((bits >> 26) & 0x7F) as u8).min(100),
             mid_boost_db: (((bits >> 33) & 0x0F) as u8).min(MAX_MID_BOOST_DB),
+            ear_focus_amt: (((bits >> 37) & 0x7F) as u8).min(100),
         }
     }
 
@@ -242,11 +253,13 @@ impl HotLoudMicConfig {
             saturator: true,
             mid_boost: false,
             raw_apm: true,
+            ear_focus: false,
             max_amount: 65,
             ott_amount: 50,
             presence_db: 5,
             sat_drive: 35,
             mid_boost_db: 3,
+            ear_focus_amt: 75,
         }
     }
 
@@ -257,7 +270,230 @@ impl HotLoudMicConfig {
                 || (self.ott && self.ott_amount > 0)
                 || self.presence
                 || (self.saturator && self.sat_drive > 0)
-                || (self.mid_boost && self.mid_boost_db > 0))
+                || (self.mid_boost && self.mid_boost_db > 0)
+                || (self.ear_focus && self.ear_focus_amt > 0))
+    }
+}
+
+/// Live lock-free CleanGate telemetry for the VST visualizer (`open`, `gr_db`, `in_peak`).
+static CLEANGATE_OPEN: AtomicBool = AtomicBool::new(true);
+static CLEANGATE_GR_X10: AtomicU32 = AtomicU32::new(0);
+static CLEANGATE_IN_X1000: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn cleangate_telemetry() -> (bool, f32, f32) {
+    let open = CLEANGATE_OPEN.load(Ordering::Relaxed);
+    let gr_db = (CLEANGATE_GR_X10.load(Ordering::Relaxed) as f32) / 10.0;
+    let in_peak = (CLEANGATE_IN_X1000.load(Ordering::Relaxed) as f32) / 1000.0;
+    (open, gr_db, in_peak)
+}
+
+/// Bit-packed parameters for all 7 built-in virtual VST studio plugins (`BasiQ`, `LoVend`,
+/// `Wider + Haas`, `Panipulator`, `PitchProof`, `CleanGate`, `Crystal`) across three lock-free
+/// `AtomicU64` words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HotPluginsConfig {
+    pub basiq_enabled: bool,
+    pub basiq_low: i8,
+    pub basiq_mid: i8,
+    pub basiq_high: i8,
+    pub basiq_level: i8,
+    pub lovend_enabled: bool,
+    pub lovend_boost: u8,
+    pub lovend_freq_hz: u8,
+    pub lovend_output: u8,
+    pub wider_enabled: bool,
+    pub wider_amount: u8,
+    pub wider_haas_ms: u8,
+    pub panip_enabled: bool,
+    pub panip_mode: u8,
+    pub panip_flip_l: bool,
+    pub panip_flip_r: bool,
+    pub panip_pan: i8,
+    pub pitch_enabled: bool,
+    pub pitch_semitones: i8,
+    pub pitch_blend: u8,
+    pub pitch_detune_cents: i8,
+    pub cgate_enabled: bool,
+    pub cgate_thresh_db: i8,
+    pub cgate_range_db: i8,
+    pub cgate_release_ms: u16,
+    pub cgate_comp_pct: u8,
+    pub cgate_hpf: bool,
+    pub crystal_enabled: bool,
+    pub crystal_amount: u8,
+    pub crystal_freq_khz: u8,
+    pub crystal_deharsh: u8,
+    pub crystal_hpf: bool,
+}
+
+const HOT_PLUG_INIT_BIT: u64 = 1u64 << 63;
+static HOT_PLUGINS_A: AtomicU64 = AtomicU64::new(0);
+static HOT_PLUGINS_B: AtomicU64 = AtomicU64::new(0);
+static HOT_PLUGINS_C: AtomicU64 = AtomicU64::new(0);
+
+impl HotPluginsConfig {
+    pub fn pack(cfg: &StereoConfig) -> (u64, u64, u64) {
+        let mut a = HOT_PLUG_INIT_BIT;
+        if cfg.basiq_enabled { a |= 1 << 0; }
+        let bl = (cfg.basiq_low.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB) - MIN_BASIQ_DB) as u64;
+        let bm = (cfg.basiq_mid.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB) - MIN_BASIQ_DB) as u64;
+        let bh = (cfg.basiq_high.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB) - MIN_BASIQ_DB) as u64;
+        let blv = (cfg.basiq_level.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB) - MIN_BASIQ_DB) as u64;
+        a |= (bl & 0x1F) << 1;
+        a |= (bm & 0x1F) << 6;
+        a |= (bh & 0x1F) << 11;
+        a |= (blv & 0x1F) << 16;
+        if cfg.lovend_enabled { a |= 1 << 21; }
+        a |= ((cfg.lovend_boost.min(100) as u64) & 0x7F) << 22;
+        a |= ((cfg.lovend_freq_hz.clamp(MIN_LOVEND_HZ, MAX_LOVEND_HZ) as u64) & 0x7F) << 29;
+        a |= ((cfg.lovend_output.min(MAX_LOVEND_OUT) as u64) & 0xFF) << 36;
+        if cfg.wider_enabled { a |= 1 << 44; }
+        a |= ((cfg.wider_amount.min(MAX_WIDER_PCT) as u64) & 0xFF) << 45;
+        a |= ((cfg.wider_haas_ms.min(MAX_WIDER_HAAS_MS) as u64) & 0x1F) << 53;
+
+        let mut b = HOT_PLUG_INIT_BIT;
+        if cfg.panip_enabled { b |= 1 << 0; }
+        b |= ((cfg.panip_mode.min(5) as u64) & 0x07) << 1;
+        if cfg.panip_flip_l { b |= 1 << 4; }
+        if cfg.panip_flip_r { b |= 1 << 5; }
+        let pan = (cfg.panip_pan.clamp(-100, 100) as i16 + 100) as u64;
+        b |= (pan & 0xFF) << 6;
+        if cfg.pitch_enabled { b |= 1 << 14; }
+        let semi = (cfg.pitch_semitones.clamp(MIN_PITCH_SEMI, MAX_PITCH_SEMI) - MIN_PITCH_SEMI) as u64;
+        let cents = (cfg.pitch_detune_cents.clamp(MIN_PITCH_CENTS, MAX_PITCH_CENTS) - MIN_PITCH_CENTS) as u64;
+        b |= (semi & 0x1F) << 15;
+        b |= ((cfg.pitch_blend.min(100) as u64) & 0x7F) << 20;
+        b |= (cents & 0x7F) << 27;
+
+        let mut c = HOT_PLUG_INIT_BIT;
+        if cfg.cgate_enabled { c |= 1 << 0; }
+        let cg_th = (cfg.cgate_thresh_db.clamp(MIN_CLEANGATE_THRESH_DB, MAX_CLEANGATE_THRESH_DB)
+            - MIN_CLEANGATE_THRESH_DB) as u64;
+        let cg_rg = (cfg.cgate_range_db.clamp(MIN_CLEANGATE_RANGE_DB, MAX_CLEANGATE_RANGE_DB)
+            - MIN_CLEANGATE_RANGE_DB) as u64;
+        let cg_rel = cfg.cgate_release_ms.clamp(MIN_CLEANGATE_REL_MS, MAX_CLEANGATE_REL_MS) as u64;
+        c |= (cg_th & 0x3F) << 1;
+        c |= (cg_rg & 0x7F) << 7;
+        c |= (cg_rel & 0x1FF) << 14;
+        c |= ((cfg.cgate_comp_pct.min(100) as u64) & 0x7F) << 23;
+        if cfg.cgate_hpf { c |= 1 << 30; }
+        if cfg.crystal_enabled { c |= 1 << 31; }
+        c |= ((cfg.crystal_amount.min(100) as u64) & 0x7F) << 32;
+        c |= ((cfg.crystal_freq_khz.clamp(MIN_CRYSTAL_KHZ, MAX_CRYSTAL_KHZ) as u64) & 0x0F) << 39;
+        c |= ((cfg.crystal_deharsh.min(100) as u64) & 0x7F) << 43;
+        if cfg.crystal_hpf { c |= 1 << 50; }
+        (a, b, c)
+    }
+
+    pub fn store_from(cfg: &StereoConfig) {
+        let (a, b, c) = Self::pack(cfg);
+        HOT_PLUGINS_A.store(a, Ordering::Release);
+        HOT_PLUGINS_B.store(b, Ordering::Release);
+        HOT_PLUGINS_C.store(c, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn load() -> Self {
+        let a = HOT_PLUGINS_A.load(Ordering::Relaxed);
+        let b = HOT_PLUGINS_B.load(Ordering::Relaxed);
+        let c = HOT_PLUGINS_C.load(Ordering::Relaxed);
+        if (a & HOT_PLUG_INIT_BIT) == 0 && a == 0 && (b & HOT_PLUG_INIT_BIT) == 0 && b == 0 && c == 0 {
+            return Self::default_off();
+        }
+        Self::unpack(a, b, c)
+    }
+
+    #[inline]
+    pub fn unpack(a: u64, b: u64, c: u64) -> Self {
+        Self {
+            basiq_enabled: (a & (1 << 0)) != 0,
+            basiq_low: (((a >> 1) & 0x1F) as i8 + MIN_BASIQ_DB).clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            basiq_mid: (((a >> 6) & 0x1F) as i8 + MIN_BASIQ_DB).clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            basiq_high: (((a >> 11) & 0x1F) as i8 + MIN_BASIQ_DB).clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            basiq_level: (((a >> 16) & 0x1F) as i8 + MIN_BASIQ_DB).clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            lovend_enabled: (a & (1 << 21)) != 0,
+            lovend_boost: (((a >> 22) & 0x7F) as u8).min(100),
+            lovend_freq_hz: (((a >> 29) & 0x7F) as u8).clamp(MIN_LOVEND_HZ, MAX_LOVEND_HZ),
+            lovend_output: (((a >> 36) & 0xFF) as u8).min(MAX_LOVEND_OUT),
+            wider_enabled: (a & (1 << 44)) != 0,
+            wider_amount: (((a >> 45) & 0xFF) as u8).min(MAX_WIDER_PCT),
+            wider_haas_ms: (((a >> 53) & 0x1F) as u8).min(MAX_WIDER_HAAS_MS),
+            panip_enabled: (b & (1 << 0)) != 0,
+            panip_mode: (((b >> 1) & 0x07) as u8).min(5),
+            panip_flip_l: (b & (1 << 4)) != 0,
+            panip_flip_r: (b & (1 << 5)) != 0,
+            panip_pan: ((((b >> 6) & 0xFF) as i16) - 100).clamp(-100, 100) as i8,
+            pitch_enabled: (b & (1 << 14)) != 0,
+            pitch_semitones: (((b >> 15) & 0x1F) as i8 + MIN_PITCH_SEMI).clamp(MIN_PITCH_SEMI, MAX_PITCH_SEMI),
+            pitch_blend: (((b >> 20) & 0x7F) as u8).min(100),
+            pitch_detune_cents: (((b >> 27) & 0x7F) as i8 + MIN_PITCH_CENTS).clamp(MIN_PITCH_CENTS, MAX_PITCH_CENTS),
+            cgate_enabled: (c & (1 << 0)) != 0,
+            cgate_thresh_db: ((((c >> 1) & 0x3F) as i8) + MIN_CLEANGATE_THRESH_DB)
+                .clamp(MIN_CLEANGATE_THRESH_DB, MAX_CLEANGATE_THRESH_DB),
+            cgate_range_db: ((((c >> 7) & 0x7F) as i8) + MIN_CLEANGATE_RANGE_DB)
+                .clamp(MIN_CLEANGATE_RANGE_DB, MAX_CLEANGATE_RANGE_DB),
+            cgate_release_ms: (((c >> 14) & 0x1FF) as u16)
+                .clamp(MIN_CLEANGATE_REL_MS, MAX_CLEANGATE_REL_MS),
+            cgate_comp_pct: (((c >> 23) & 0x7F) as u8).min(100),
+            cgate_hpf: (c & (1 << 30)) != 0,
+            crystal_enabled: (c & (1 << 31)) != 0,
+            crystal_amount: (((c >> 32) & 0x7F) as u8).min(100),
+            crystal_freq_khz: (((c >> 39) & 0x0F) as u8).clamp(MIN_CRYSTAL_KHZ, MAX_CRYSTAL_KHZ),
+            crystal_deharsh: (((c >> 43) & 0x7F) as u8).min(100),
+            crystal_hpf: (c & (1 << 50)) != 0,
+        }
+    }
+
+    #[inline]
+    pub const fn default_off() -> Self {
+        Self {
+            basiq_enabled: false,
+            basiq_low: 0,
+            basiq_mid: 0,
+            basiq_high: 0,
+            basiq_level: 0,
+            lovend_enabled: false,
+            lovend_boost: 55,
+            lovend_freq_hz: 75,
+            lovend_output: 100,
+            wider_enabled: false,
+            wider_amount: 100,
+            wider_haas_ms: 0,
+            panip_enabled: false,
+            panip_mode: 0,
+            panip_flip_l: false,
+            panip_flip_r: false,
+            panip_pan: 0,
+            pitch_enabled: false,
+            pitch_semitones: 0,
+            pitch_blend: 100,
+            pitch_detune_cents: 0,
+            cgate_enabled: false,
+            cgate_thresh_db: -42,
+            cgate_range_db: -60,
+            cgate_release_ms: 120,
+            cgate_comp_pct: 0,
+            cgate_hpf: true,
+            crystal_enabled: false,
+            crystal_amount: 45,
+            crystal_freq_khz: 7,
+            crystal_deharsh: 40,
+            crystal_hpf: false,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.basiq_enabled
+            || self.lovend_enabled
+            || (self.wider_enabled && (self.wider_amount > 0 || self.wider_haas_ms > 0))
+            || self.panip_enabled
+            || (self.pitch_enabled
+                && self.pitch_blend > 0
+                && (self.pitch_semitones != 0 || self.pitch_detune_cents != 0))
+            || self.cgate_enabled
+            || (self.crystal_enabled && (self.crystal_amount > 0 || self.crystal_hpf))
     }
 }
 
@@ -391,6 +627,34 @@ impl BiquadCoeffs {
             a2: a2 / a0,
         }
     }
+
+    fn bandpass(freq_hz: f32, q: f32) -> Self {
+        let w0 = 2.0 * PI * freq_hz / SAMPLE_RATE;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b1: 0.0,
+            b2: -alpha / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+        }
+    }
+
+    fn allpass(freq_hz: f32, q: f32) -> Self {
+        let w0 = 2.0 * PI * freq_hz / SAMPLE_RATE;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 - alpha) / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: (1.0 + alpha) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -463,19 +727,68 @@ pub struct DspState {
     gate_hold_samples: u32,
     // Compressor envelope
     comp_env: f32,
-    // LoudMic engine state (tight 110Hz HPF, 3.2kHz presence EQ, 3-band OTT, saturator DC block, maximizer)
+    // LoudMic engine state (tight 110Hz HPF, 3.2kHz presence EQ, 3-band OTT, saturator DC block, maximizer, Ear Focus)
     loud_hpf: StereoBiquad,
     loud_presence_eq: StereoBiquad,
     loud_ott_lp: StereoBiquad,
     loud_ott_hp: StereoBiquad,
+    ear_hpf1: StereoBiquad,
+    ear_hpf2: StereoBiquad,
+    ear_peak: StereoBiquad,
+    ear_lpf: StereoBiquad,
     loud_filters_init: bool,
     last_presence_db: u8,
+    last_ear_focus_amt: u8,
     ott_env_low: f32,
     ott_env_mid: f32,
     ott_env_high: f32,
     max_env: f32,
     sat_dc_l: f32,
     sat_dc_r: f32,
+    // Built-in Plugin 1: BasiQ (3-band Baxandall EQ)
+    basiq_lo: StereoBiquad,
+    basiq_mi: StereoBiquad,
+    basiq_hi: StereoBiquad,
+    last_basiq_low: i8,
+    last_basiq_mid: i8,
+    last_basiq_high: i8,
+    // Built-in Plugin 2: LoVend (sub-bass harmonic enhancer)
+    lovend_hpf: StereoBiquad,
+    lovend_bp: StereoBiquad,
+    lovend_init: bool,
+    last_lovend_freq: u8,
+    // Built-in Plugin 3: Wider (Infected Mushroom-style mono-compatible all-pass + comb widener + integrated Haas)
+    wider_ap1: StereoBiquad,
+    wider_ap2: StereoBiquad,
+    wider_ap3: StereoBiquad,
+    wider_init: bool,
+    wider_comb: [f32; 128],
+    wider_comb_pos: usize,
+    wider_haas_buf: [f32; 2048],
+    wider_haas_pos: usize,
+    // Built-in Plugin 5: PitchProof (dual-head Hann-windowed granular pitch shifter)
+    pitch_buf_l: [f32; 1024],
+    pitch_buf_r: [f32; 1024],
+    pitch_write_pos: usize,
+    pitch_phase: f32,
+    // Built-in Plugin 6: CleanGate (transparent hysteresis noise gate + opto vocal compressor)
+    cgate_hpf: StereoBiquad,
+    cgate_hpf_init: bool,
+    cgate_gain: f32,
+    cgate_hold: u32,
+    cgate_comp_env: f32,
+    // Built-in Plugin 7: Crystal (DOTEC-AUDIO DeeCrystal-style clean presence/air exciter + de-harsher)
+    crystal_hpf: StereoBiquad,
+    crystal_shelf: StereoBiquad,
+    crystal_split_hp: StereoBiquad,
+    crystal_sheen_hp: StereoBiquad,
+    crystal_sib_bp: StereoBiquad,
+    crystal_init: bool,
+    last_crystal_amt: u8,
+    last_crystal_khz: u8,
+    crystal_sib_env: f32,
+    crystal_dc_l: f32,
+    crystal_dc_r: f32,
     // Haas delay line (1024-sample power-of-2 ring buffer; 20ms @ 48kHz = 960 samples)
     haas_buf: [f32; 1024],
     haas_pos: usize,
@@ -504,20 +817,63 @@ impl DspState {
             loud_presence_eq: StereoBiquad::new(),
             loud_ott_lp: StereoBiquad::new(),
             loud_ott_hp: StereoBiquad::new(),
+            ear_hpf1: StereoBiquad::new(),
+            ear_hpf2: StereoBiquad::new(),
+            ear_peak: StereoBiquad::new(),
+            ear_lpf: StereoBiquad::new(),
             loud_filters_init: false,
             last_presence_db: 0,
+            last_ear_focus_amt: 0,
             ott_env_low: 0.0,
             ott_env_mid: 0.0,
             ott_env_high: 0.0,
             max_env: 0.0,
             sat_dc_l: 0.0,
             sat_dc_r: 0.0,
+            basiq_lo: StereoBiquad::new(),
+            basiq_mi: StereoBiquad::new(),
+            basiq_hi: StereoBiquad::new(),
+            last_basiq_low: 0,
+            last_basiq_mid: 0,
+            last_basiq_high: 0,
+            lovend_hpf: StereoBiquad::new(),
+            lovend_bp: StereoBiquad::new(),
+            lovend_init: false,
+            last_lovend_freq: 0,
+            wider_ap1: StereoBiquad::new(),
+            wider_ap2: StereoBiquad::new(),
+            wider_ap3: StereoBiquad::new(),
+            wider_init: false,
+            wider_comb: [0.0; 128],
+            wider_comb_pos: 0,
+            wider_haas_buf: [0.0; 2048],
+            wider_haas_pos: 0,
+            pitch_buf_l: [0.0; 1024],
+            pitch_buf_r: [0.0; 1024],
+            pitch_write_pos: 0,
+            pitch_phase: 0.0,
+            cgate_hpf: StereoBiquad::new(),
+            cgate_hpf_init: false,
+            cgate_gain: 1.0,
+            cgate_hold: 0,
+            cgate_comp_env: 0.0,
+            crystal_hpf: StereoBiquad::new(),
+            crystal_shelf: StereoBiquad::new(),
+            crystal_split_hp: StereoBiquad::new(),
+            crystal_sheen_hp: StereoBiquad::new(),
+            crystal_sib_bp: StereoBiquad::new(),
+            crystal_init: false,
+            last_crystal_amt: 255,
+            last_crystal_khz: 0,
+            crystal_sib_env: 0.0,
+            crystal_dc_l: 0.0,
+            crystal_dc_r: 0.0,
             haas_buf: [0.0; 1024],
             haas_pos: 0,
         }
     }
 
-    fn sync_filters(&mut self, dsp: &HotDspConfig, loud: &HotLoudMicConfig) {
+    fn sync_filters(&mut self, dsp: &HotDspConfig, loud: &HotLoudMicConfig, plug: &HotPluginsConfig) {
         if dsp.hpf_enabled && !self.hpf_initialized {
             self.hpf.c = BiquadCoeffs::highpass(80.0, 0.7071);
             self.hpf.reset();
@@ -549,9 +905,15 @@ impl DspState {
                 self.loud_hpf.c = BiquadCoeffs::highpass(110.0, 0.7071);
                 self.loud_ott_lp.c = BiquadCoeffs::lowpass(200.0, 0.7071);
                 self.loud_ott_hp.c = BiquadCoeffs::highpass(3000.0, 0.7071);
+                self.ear_hpf1.c = BiquadCoeffs::highpass(220.0, 0.7071);
+                self.ear_hpf2.c = BiquadCoeffs::highpass(220.0, 0.7071);
+                self.ear_lpf.c = BiquadCoeffs::lowpass(6800.0, 0.80);
                 self.loud_hpf.reset();
                 self.loud_ott_lp.reset();
                 self.loud_ott_hp.reset();
+                self.ear_hpf1.reset();
+                self.ear_hpf2.reset();
+                self.ear_lpf.reset();
                 self.loud_filters_init = true;
             }
             let target_pres = if loud.presence { loud.presence_db } else { 0 };
@@ -562,6 +924,80 @@ impl DspState {
                     self.loud_presence_eq.reset();
                 }
                 self.last_presence_db = target_pres;
+            }
+            let target_ear = if loud.ear_focus { loud.ear_focus_amt } else { 0 };
+            if target_ear != self.last_ear_focus_amt {
+                let peak_db = 10.0 * (target_ear as f32 / 100.0);
+                self.ear_peak.c = BiquadCoeffs::peaking(3300.0, 0.85, peak_db);
+                if target_ear == 0 {
+                    self.ear_peak.reset();
+                }
+                self.last_ear_focus_amt = target_ear;
+            }
+        }
+        if plug.basiq_enabled {
+            if plug.basiq_low != self.last_basiq_low {
+                self.basiq_lo.c = BiquadCoeffs::low_shelf(110.0, plug.basiq_low as f32);
+                if plug.basiq_low == 0 { self.basiq_lo.reset(); }
+                self.last_basiq_low = plug.basiq_low;
+            }
+            if plug.basiq_mid != self.last_basiq_mid {
+                self.basiq_mi.c = BiquadCoeffs::peaking(1100.0, 0.72, plug.basiq_mid as f32);
+                if plug.basiq_mid == 0 { self.basiq_mi.reset(); }
+                self.last_basiq_mid = plug.basiq_mid;
+            }
+            if plug.basiq_high != self.last_basiq_high {
+                self.basiq_hi.c = BiquadCoeffs::high_shelf(6500.0, plug.basiq_high as f32);
+                if plug.basiq_high == 0 { self.basiq_hi.reset(); }
+                self.last_basiq_high = plug.basiq_high;
+            }
+        }
+        if plug.lovend_enabled {
+            if !self.lovend_init {
+                self.lovend_hpf.c = BiquadCoeffs::highpass(42.0, 0.7071);
+                self.lovend_hpf.reset();
+                self.lovend_init = true;
+            }
+            if plug.lovend_freq_hz != self.last_lovend_freq {
+                self.lovend_bp.c = BiquadCoeffs::bandpass(plug.lovend_freq_hz as f32, 1.35);
+                self.lovend_bp.reset();
+                self.last_lovend_freq = plug.lovend_freq_hz;
+            }
+        }
+        if plug.wider_enabled && !self.wider_init {
+            self.wider_ap1.c = BiquadCoeffs::allpass(320.0, 0.80);
+            self.wider_ap2.c = BiquadCoeffs::allpass(1150.0, 0.80);
+            self.wider_ap3.c = BiquadCoeffs::allpass(3600.0, 0.80);
+            self.wider_ap1.reset();
+            self.wider_ap2.reset();
+            self.wider_ap3.reset();
+            self.wider_init = true;
+        }
+        if plug.cgate_enabled && plug.cgate_hpf && !self.cgate_hpf_init {
+            self.cgate_hpf.c = BiquadCoeffs::highpass(80.0, 0.7071);
+            self.cgate_hpf.reset();
+            self.cgate_hpf_init = true;
+        }
+        if plug.crystal_enabled {
+            if !self.crystal_init {
+                self.crystal_hpf.c = BiquadCoeffs::highpass(80.0, 0.7071);
+                self.crystal_sheen_hp.c = BiquadCoeffs::highpass(2400.0, 0.7071);
+                self.crystal_sib_bp.c = BiquadCoeffs::bandpass(7500.0, 1.4);
+                self.crystal_hpf.reset();
+                self.crystal_sheen_hp.reset();
+                self.crystal_sib_bp.reset();
+                self.crystal_init = true;
+            }
+            if plug.crystal_amount != self.last_crystal_amt || plug.crystal_freq_khz != self.last_crystal_khz {
+                let fc = (plug.crystal_freq_khz as f32) * 1000.0;
+                let shelf_db = 7.5 * (plug.crystal_amount as f32 / 100.0);
+                self.crystal_shelf.c = BiquadCoeffs::high_shelf(fc, shelf_db);
+                self.crystal_split_hp.c = BiquadCoeffs::highpass((fc * 0.65).max(2000.0), 0.7071);
+                if plug.crystal_amount == 0 {
+                    self.crystal_shelf.reset();
+                }
+                self.last_crystal_amt = plug.crystal_amount;
+                self.last_crystal_khz = plug.crystal_freq_khz;
             }
         }
     }
@@ -577,7 +1013,8 @@ impl DspState {
         target_gain: f32,
     ) -> FrameProcessResult {
         let loud = HotLoudMicConfig::load();
-        self.sync_filters(dsp, &loud);
+        let plug = HotPluginsConfig::load();
+        self.sync_filters(dsp, &loud, &plug);
 
         let use_loud_pres = loud.enabled && loud.presence;
         let use_loud_ott = loud.enabled && loud.ott && loud.ott_amount > 0;
@@ -594,6 +1031,66 @@ impl DspState {
         let use_loud_max = loud.enabled && loud.maximizer && loud.max_amount > 0;
         let max_amt = (loud.max_amount as f32) / 100.0;
         let max_pre_gain = 1.0 + 3.0 * max_amt; // up to +12 dB drive into fast brickwall maximizer
+        let use_ear_focus = loud.enabled && loud.ear_focus && loud.ear_focus_amt > 0;
+        let ear_wet = (loud.ear_focus_amt as f32) / 100.0;
+
+        // Precompute built-in plugin constants (zero per-sample pow/trig overhead)
+        let use_pitch = plug.pitch_enabled
+            && plug.pitch_blend > 0
+            && (plug.pitch_semitones != 0 || plug.pitch_detune_cents != 0);
+        let pitch_wet = (plug.pitch_blend as f32) / 100.0;
+        let pitch_phase_inc = if use_pitch {
+            let semi = (plug.pitch_semitones as f32) + (plug.pitch_detune_cents as f32) / 100.0;
+            let ratio = 2.0f32.powf(semi / 12.0);
+            (1.0 - ratio) / 1024.0
+        } else {
+            0.0
+        };
+        let use_lovend = plug.lovend_enabled;
+        let lovend_boost = (plug.lovend_boost as f32) / 100.0;
+        let lovend_out = (plug.lovend_output as f32) / 100.0;
+        let use_basiq = plug.basiq_enabled;
+        let basiq_level_gain = if use_basiq && plug.basiq_level != 0 {
+            10.0f32.powf((plug.basiq_level as f32) / 20.0)
+        } else {
+            1.0
+        };
+        let use_wider = plug.wider_enabled && plug.wider_amount > 0;
+        let wider_scale = ((plug.wider_amount as f32) / 100.0) * 0.85;
+        let wider_haas_delay = if plug.wider_enabled && plug.wider_haas_ms > 0 {
+            ((plug.wider_haas_ms as usize) * 48).min(1200)
+        } else {
+            0
+        };
+        let use_panip = plug.panip_enabled;
+        let panip_mode = PanipulatorMode::from_u8(plug.panip_mode);
+        let (panip_gl, panip_gr) = if use_panip && plug.panip_pan != 0 {
+            let theta = ((plug.panip_pan as f32 + 100.0) / 200.0) * (PI * 0.5);
+            const SQRT2: f32 = core::f32::consts::SQRT_2;
+            (theta.cos() * SQRT2, theta.sin() * SQRT2)
+        } else {
+            (1.0f32, 1.0f32)
+        };
+        let use_cgate = plug.cgate_enabled;
+        let cg_open_thresh = if use_cgate {
+            10.0f32.powf((plug.cgate_thresh_db as f32) / 20.0)
+        } else {
+            0.0
+        };
+        let cg_close_thresh = cg_open_thresh * 0.631; // -4.0 dB hysteresis prevents chatter
+        let cg_floor = if plug.cgate_range_db <= MIN_CLEANGATE_RANGE_DB {
+            0.0
+        } else {
+            10.0f32.powf((plug.cgate_range_db as f32) / 20.0)
+        };
+        let cg_rel_coeff = 1.0 - (-1.0 / (SAMPLE_RATE * (plug.cgate_release_ms as f32 / 1000.0))).exp();
+        let cg_comp_amt = (plug.cgate_comp_pct as f32) / 100.0;
+        let use_crystal = plug.crystal_enabled;
+        let crystal_amt = (plug.crystal_amount as f32) / 100.0;
+        let crystal_deharsh = (plug.crystal_deharsh as f32) / 100.0;
+        let mut cg_frame_peak = 0.0f32;
+        let mut cg_min_gain = 1.0f32;
+        let mut cg_closed_samples = 0usize;
 
         let use_hpf = dsp.hpf_enabled;
         let use_bass = dsp.eq_bass_db != 0;
@@ -716,6 +1213,212 @@ impl DspState {
                 r *= bal_r;
             }
 
+            // 5b. Built-In Studio VST Plugin Rack:
+            //     CleanGate -> PitchProof -> LoVend -> BasiQ -> Crystal -> Wider (+Haas) -> Panipulator
+            if use_cgate {
+                if plug.cgate_hpf {
+                    (l, r) = self.cgate_hpf.process(l, r);
+                }
+                let amp = l.abs().max(r.abs());
+                if amp > cg_frame_peak {
+                    cg_frame_peak = amp;
+                }
+                // Bit-transparent 1.0 open gain + 4 dB hysteresis + 40 ms hold + smooth release to Range floor
+                const CG_ATTACK: f32 = 0.0104; // ~2 ms smooth zero-click attack
+                const CG_HOLD_SAMPLES: u32 = 1920; // 40 ms @ 48 kHz
+                if amp >= cg_open_thresh {
+                    self.cgate_hold = CG_HOLD_SAMPLES;
+                    self.cgate_gain += (1.0 - self.cgate_gain) * CG_ATTACK;
+                } else if self.cgate_hold > 0 {
+                    if amp >= cg_close_thresh {
+                        self.cgate_hold = CG_HOLD_SAMPLES;
+                    } else {
+                        self.cgate_hold -= 1;
+                    }
+                    self.cgate_gain += (1.0 - self.cgate_gain) * CG_ATTACK;
+                } else {
+                    self.cgate_gain += (cg_floor - self.cgate_gain) * cg_rel_coeff;
+                    if cg_floor == 0.0 && self.cgate_gain < 1e-4 {
+                        self.cgate_gain = 0.0;
+                    }
+                }
+                if !self.cgate_gain.is_finite() {
+                    self.cgate_gain = 1.0;
+                }
+                if self.cgate_gain < 0.35 {
+                    cg_closed_samples += 1;
+                }
+                let mut total_gr = self.cgate_gain;
+                l *= self.cgate_gain;
+                r *= self.cgate_gain;
+
+                // Transparent soft-knee vocal opto-compressor (only when Comp knob > 0%)
+                if cg_comp_amt > 0.005 {
+                    let pk = l.abs().max(r.abs());
+                    if !self.cgate_comp_env.is_finite() {
+                        self.cgate_comp_env = 0.0;
+                    }
+                    let c_coeff = if pk > self.cgate_comp_env { 0.0026 } else { 0.00019 };
+                    self.cgate_comp_env += (pk - self.cgate_comp_env) * c_coeff;
+                    let thresh = 0.25 - 0.16 * cg_comp_amt; // -12 dBFS down to -21 dBFS
+                    let ratio = 1.5 + 3.0 * cg_comp_amt; // 1.5:1 up to 4.5:1
+                    let makeup = 1.0 + 0.55 * cg_comp_amt;
+                    let gr = if self.cgate_comp_env > thresh {
+                        (thresh / self.cgate_comp_env).powf(1.0 - 1.0 / ratio)
+                    } else {
+                        1.0
+                    };
+                    total_gr *= gr;
+                    l *= gr * makeup;
+                    r *= gr * makeup;
+                }
+                if total_gr < cg_min_gain {
+                    cg_min_gain = total_gr;
+                }
+            } else {
+                self.cgate_gain = 1.0;
+            }
+
+            if use_pitch {
+                let wp = self.pitch_write_pos;
+                self.pitch_buf_l[wp] = l;
+                self.pitch_buf_r[wp] = r;
+
+                let ph_a = self.pitch_phase;
+                let ph_b = (ph_a + 0.5).fract();
+                let wa = 0.5 * (1.0 - (2.0 * PI * ph_a).cos());
+                let wb = 1.0 - wa;
+
+                let da = ph_a * 1024.0;
+                let db = ph_b * 1024.0;
+                let (pl_a, pr_a) = pitch_read_frac(&self.pitch_buf_l, &self.pitch_buf_r, wp, da);
+                let (pl_b, pr_b) = pitch_read_frac(&self.pitch_buf_l, &self.pitch_buf_r, wp, db);
+                let wet_l = pl_a * wa + pl_b * wb;
+                let wet_r = pr_a * wa + pr_b * wb;
+                l = l + (wet_l - l) * pitch_wet;
+                r = r + (wet_r - r) * pitch_wet;
+
+                self.pitch_write_pos = (wp + 1) & 1023;
+                self.pitch_phase = (self.pitch_phase + pitch_phase_inc).rem_euclid(1.0);
+            }
+
+            if use_lovend {
+                let (cl, cr) = self.lovend_hpf.process(l, r);
+                let (bl, br) = self.lovend_bp.process(cl, cr);
+                // Warm asymmetric harmonic saturation in the selected bass band
+                let drv = 1.0 + 3.2 * lovend_boost;
+                let hl = (bl * drv + 0.24 * bl * bl).tanh();
+                let hr = (br * drv + 0.24 * br * br).tanh();
+                let add = lovend_boost * 1.45;
+                l = (cl + hl * add) * lovend_out;
+                r = (cr + hr * add) * lovend_out;
+            }
+
+            if use_basiq {
+                if plug.basiq_low != 0 {
+                    (l, r) = self.basiq_lo.process(l, r);
+                }
+                if plug.basiq_mid != 0 {
+                    (l, r) = self.basiq_mi.process(l, r);
+                }
+                if plug.basiq_high != 0 {
+                    (l, r) = self.basiq_hi.process(l, r);
+                }
+                if plug.basiq_level != 0 {
+                    l *= basiq_level_gain;
+                    r *= basiq_level_gain;
+                }
+            }
+
+            if use_crystal {
+                if plug.crystal_hpf {
+                    (l, r) = self.crystal_hpf.process(l, r);
+                }
+                if crystal_amt > 0.005 {
+                    // DOTEC-AUDIO DeeCrystal-style clean air shelf + silky even-order harmonic sheen
+                    // + dynamic 7.5 kHz sibilance de-harsher so vocals stay glassy, never piercing.
+                    let (sh_l, sh_r) = self.crystal_shelf.process(l, r);
+                    let (hi_l, hi_r) = self.crystal_split_hp.process(l, r);
+                    let exc_l_raw = (hi_l * 1.45).tanh() + 0.22 * hi_l * hi_l.abs();
+                    let exc_r_raw = (hi_r * 1.45).tanh() + 0.22 * hi_r * hi_r.abs();
+                    self.crystal_dc_l += (exc_l_raw - self.crystal_dc_l) * 0.001;
+                    self.crystal_dc_r += (exc_r_raw - self.crystal_dc_r) * 0.001;
+                    if !self.crystal_dc_l.is_finite() { self.crystal_dc_l = 0.0; }
+                    if !self.crystal_dc_r.is_finite() { self.crystal_dc_r = 0.0; }
+                    let (sp_l, sp_r) = self.crystal_sheen_hp.process(
+                        exc_l_raw - self.crystal_dc_l,
+                        exc_r_raw - self.crystal_dc_r,
+                    );
+                    let (sib_l, sib_r) = self.crystal_sib_bp.process(sh_l, sh_r);
+                    let sib_pk = sib_l.abs().max(sib_r.abs());
+                    if !self.crystal_sib_env.is_finite() {
+                        self.crystal_sib_env = 0.0;
+                    }
+                    let sc = if sib_pk > self.crystal_sib_env { 0.025 } else { 0.0008 };
+                    self.crystal_sib_env += (sib_pk - self.crystal_sib_env) * sc;
+                    let tame = if crystal_deharsh > 0.01 && self.crystal_sib_env > 0.16 {
+                        let over = ((self.crystal_sib_env - 0.16) / 0.16).min(3.0);
+                        (1.0 - 0.68 * crystal_deharsh * (over / (1.0 + over))).clamp(0.25, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let sheen_mix = 0.32 * crystal_amt * tame;
+                    let shelf_mix = tame;
+                    l = l + (sh_l - l) * shelf_mix + sp_l * sheen_mix;
+                    r = r + (sh_r - r) * shelf_mix + sp_r * sheen_mix;
+                }
+            }
+
+            if use_wider {
+                // Phase-safe 100% mono-compatible widener: +diff on L, -diff on R cancels identically in L+R
+                let mono = 0.5 * (l + r);
+                let (a1, _) = self.wider_ap1.process(mono, 0.0);
+                let (a2, _) = self.wider_ap2.process(a1, 0.0);
+                let (a3, _) = self.wider_ap3.process(a2, 0.0);
+                let wp = self.wider_comb_pos;
+                let delayed = self.wider_comb[(wp + 128 - 67) & 127];
+                self.wider_comb[wp] = mono;
+                self.wider_comb_pos = (wp + 1) & 127;
+                let diff = (a3 - mono) * 0.55 + (mono - delayed) * 0.45;
+                l += diff * wider_scale;
+                r -= diff * wider_scale;
+            }
+            if wider_haas_delay > 0 {
+                // Integrated Haas psychoacoustic stereo delay inside Wider (0..25 ms @ 48 kHz)
+                self.wider_haas_buf[self.wider_haas_pos] = r;
+                let rp = (self.wider_haas_pos + 2048 - wider_haas_delay) & 2047;
+                let delayed_r = self.wider_haas_buf[rp];
+                self.wider_haas_pos = (self.wider_haas_pos + 1) & 2047;
+                r = delayed_r * 0.85 + r * 0.15;
+            }
+
+            if use_panip {
+                (l, r) = match panip_mode {
+                    PanipulatorMode::Stereo => (l, r),
+                    PanipulatorMode::Mono => {
+                        let m = 0.5 * (l + r);
+                        (m, m)
+                    }
+                    PanipulatorMode::Swap => (r, l),
+                    PanipulatorMode::Left => (l, 0.0),
+                    PanipulatorMode::Right => (0.0, r),
+                    PanipulatorMode::Side => {
+                        let s = 0.5 * (l - r);
+                        (s, -s)
+                    }
+                };
+                if plug.panip_flip_l {
+                    l = -l;
+                }
+                if plug.panip_flip_r {
+                    r = -r;
+                }
+                if plug.panip_pan != 0 {
+                    l *= panip_gl;
+                    r *= panip_gr;
+                }
+            }
+
             // 6. Smooth Stereo-Linked 3:1 Voice Compressor
             if dsp.compressor {
                 let peak = l.abs().max(r.abs());
@@ -804,6 +1507,16 @@ impl DspState {
                 l *= max_gain;
                 r *= max_gain;
             }
+            if use_ear_focus {
+                // Psychoacoustic 2–5 kHz Overtalk Concentrator + Anti-Fizz:
+                // Dual 220 Hz HPF -> +10 dB resonant 3.3 kHz ear peak -> 6.8 kHz anti-fizz LPF
+                let (el1, er1) = self.ear_hpf1.process(l, r);
+                let (el2, er2) = self.ear_hpf2.process(el1, er1);
+                let (el3, er3) = self.ear_peak.process(el2, er2);
+                let (el4, er4) = self.ear_lpf.process(el3, er3);
+                l = l + (el4 - l) * ear_wet;
+                r = r + (er4 - r) * ear_wet;
+            }
 
             // 7. Smooth dB Gain Booster + Limiter / Hard Clip
             g += gain_step;
@@ -849,11 +1562,37 @@ impl DspState {
             dst[i * 2 + 1] = r;
         }
 
+        if use_cgate {
+            let gr_db = if cg_min_gain < 0.999 {
+                (-20.0 * cg_min_gain.max(1e-4).log10()).clamp(0.0, 80.0)
+            } else {
+                0.0
+            };
+            CLEANGATE_OPEN.store(cg_closed_samples <= frames / 2, Ordering::Relaxed);
+            CLEANGATE_GR_X10.store((gr_db * 10.0) as u32, Ordering::Relaxed);
+            CLEANGATE_IN_X1000.store((cg_frame_peak.min(1.0) * 1000.0) as u32, Ordering::Relaxed);
+        } else {
+            CLEANGATE_OPEN.store(true, Ordering::Relaxed);
+            CLEANGATE_GR_X10.store(0, Ordering::Relaxed);
+        }
+
         FrameProcessResult {
             clipped,
-            gate_closed: use_gate && gate_closed_samples > frames / 2,
+            gate_closed: (use_gate && gate_closed_samples > frames / 2)
+                || (use_cgate && cg_closed_samples > frames / 2),
         }
     }
+}
+
+#[inline]
+fn pitch_read_frac(buf_l: &[f32; 1024], buf_r: &[f32; 1024], write_pos: usize, delay: f32) -> (f32, f32) {
+    let d_int = delay.floor() as usize;
+    let frac = delay - (d_int as f32);
+    let i0 = (write_pos + 1024 - (d_int & 1023)) & 1023;
+    let i1 = (i0 + 1023) & 1023;
+    let l = buf_l[i0] + (buf_l[i1] - buf_l[i0]) * frac;
+    let r = buf_r[i0] + (buf_r[i1] - buf_r[i0]) * frac;
+    (l, r)
 }
 
 #[inline]
@@ -973,6 +1712,7 @@ mod tests {
     fn gate_boost_drives_unclamped_opus_floats() {
         let _guard = DSP_TEST_LOCK.lock().unwrap();
         HotLoudMicConfig::store_from(&StereoConfig::default());
+        HotPluginsConfig::store_from(&StereoConfig::default());
         let mut state = DspState::new();
         let src = [0.5f32, -0.4, 0.25, -0.25];
         let mut dst = [0.0f32; 4];
@@ -989,6 +1729,7 @@ mod tests {
     #[test]
     fn loudmic_pack_unpack_and_boosts_quiet_voice() {
         let _guard = DSP_TEST_LOCK.lock().unwrap();
+        HotPluginsConfig::store_from(&StereoConfig::default());
         let mut cfg = StereoConfig::default();
         cfg.loudmic_enabled = true;
         cfg.loud_maximizer = true;
@@ -1034,6 +1775,7 @@ mod tests {
     fn width_zero_collapses_to_mono_and_swap_swaps() {
         let _guard = DSP_TEST_LOCK.lock().unwrap();
         HotLoudMicConfig::store_from(&StereoConfig::default());
+        HotPluginsConfig::store_from(&StereoConfig::default());
         let mut state = DspState::new();
         let src = [0.6f32, -0.2, 0.4, 0.0, 0.2, 0.8, -0.5, 0.5];
         let mut dst = [0.0f32; 8];
@@ -1071,6 +1813,7 @@ mod tests {
     fn nan_samples_do_not_poison_dsp_and_all_min_config_packs_nonzero() {
         let _guard = DSP_TEST_LOCK.lock().unwrap();
         HotLoudMicConfig::store_from(&StereoConfig::default());
+        HotPluginsConfig::store_from(&StereoConfig::default());
         let mut cfg = StereoConfig::default();
         cfg.stereo_width = 0;
         cfg.balance = -100;
@@ -1100,5 +1843,160 @@ mod tests {
         state.process_frame(&bad_src, &mut dst, 4, &dsp, 1.0, 1.0);
         assert!(dst.iter().all(|s| s.is_finite()));
         assert!(dst[2].abs() > 0.05 && dst[3].abs() > 0.05);
+    }
+
+    #[test]
+    fn builtin_plugins_pack_unpack_and_process_cleanly() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap();
+        HotLoudMicConfig::store_from(&StereoConfig::default());
+
+        let mut cfg = StereoConfig::default();
+        cfg.basiq_enabled = true;
+        cfg.basiq_low = -4;
+        cfg.basiq_mid = 8;
+        cfg.basiq_high = 5;
+        cfg.basiq_level = 3;
+        cfg.lovend_enabled = true;
+        cfg.lovend_boost = 75;
+        cfg.lovend_freq_hz = 80;
+        cfg.lovend_output = 110;
+        cfg.wider_enabled = true;
+        cfg.wider_amount = 150;
+        cfg.wider_haas_ms = 12;
+        cfg.panip_enabled = true;
+        cfg.panip_mode = PanipulatorMode::Stereo as u8;
+        cfg.panip_flip_l = true;
+        cfg.panip_flip_r = false;
+        cfg.panip_pan = -35;
+        cfg.pitch_enabled = true;
+        cfg.pitch_semitones = 5;
+        cfg.pitch_blend = 70;
+        cfg.pitch_detune_cents = -15;
+        cfg.cgate_enabled = true;
+        cfg.cgate_thresh_db = -38;
+        cfg.cgate_range_db = -50;
+        cfg.cgate_release_ms = 160;
+        cfg.cgate_comp_pct = 45;
+        cfg.cgate_hpf = true;
+        cfg.crystal_enabled = true;
+        cfg.crystal_amount = 65;
+        cfg.crystal_freq_khz = 8;
+        cfg.crystal_deharsh = 50;
+        cfg.crystal_hpf = true;
+
+        let (a, b, c) = HotPluginsConfig::pack(&cfg);
+        let u = HotPluginsConfig::unpack(a, b, c);
+        assert!(u.basiq_enabled && u.basiq_low == -4 && u.basiq_mid == 8 && u.basiq_high == 5 && u.basiq_level == 3);
+        assert!(u.lovend_enabled && u.lovend_boost == 75 && u.lovend_freq_hz == 80 && u.lovend_output == 110);
+        assert!(u.wider_enabled && u.wider_amount == 150 && u.wider_haas_ms == 12);
+        assert!(u.panip_enabled && u.panip_flip_l && !u.panip_flip_r && u.panip_pan == -35);
+        assert!(u.pitch_enabled && u.pitch_semitones == 5 && u.pitch_blend == 70 && u.pitch_detune_cents == -15);
+        assert!(u.cgate_enabled && u.cgate_thresh_db == -38 && u.cgate_range_db == -50 && u.cgate_release_ms == 160 && u.cgate_comp_pct == 45 && u.cgate_hpf);
+        assert!(u.crystal_enabled && u.crystal_amount == 65 && u.crystal_freq_khz == 8 && u.crystal_deharsh == 50 && u.crystal_hpf);
+
+        // Verify CleanGate is bit-transparent above threshold and cleanly attenuates quiet noise below threshold
+        let mut cg_cfg = StereoConfig::default();
+        cg_cfg.cgate_enabled = true;
+        cg_cfg.cgate_thresh_db = -30; // ~0.0316
+        cg_cfg.cgate_range_db = -80;  // full mute
+        cg_cfg.cgate_release_ms = 20;
+        cg_cfg.cgate_comp_pct = 0;
+        cg_cfg.cgate_hpf = false;
+        HotPluginsConfig::store_from(&cg_cfg);
+        let mut st_cg = DspState::new();
+        let dsp = HotDspConfig::default_passthrough();
+        let mut quiet = [0.002f32; 512]; // -54 dBFS background hiss
+        let mut out_q = [0.0f32; 512];
+        for _ in 0..20 {
+            st_cg.process_frame(&quiet, &mut out_q, 256, &dsp, 1.0, 1.0);
+        }
+        assert!(out_q[510].abs() < 0.0005, "CleanGate did not attenuate noise: {}", out_q[510]);
+        quiet.fill(0.25); // loud voice above -30 dBFS
+        for _ in 0..6 {
+            st_cg.process_frame(&quiet, &mut out_q, 256, &dsp, 1.0, 1.0);
+        }
+        assert!((out_q[510] - 0.25).abs() < 0.01, "CleanGate colored open voice: {}", out_q[510]);
+
+        // Verify Crystal lifts high-frequency air cleanly
+        let mut cr_cfg = StereoConfig::default();
+        cr_cfg.crystal_enabled = true;
+        cr_cfg.crystal_amount = 80;
+        cr_cfg.crystal_freq_khz = 6;
+        cr_cfg.crystal_deharsh = 40;
+        HotPluginsConfig::store_from(&cr_cfg);
+        let mut st_cr = DspState::new();
+        let mut hi_in = [0.0f32; 512];
+        let mut hi_out = [0.0f32; 512];
+        for i in 0..256 {
+            let v = 0.08 * (2.0 * PI * 8000.0 * (i as f32) / SAMPLE_RATE).sin();
+            hi_in[i * 2] = v;
+            hi_in[i * 2 + 1] = v;
+        }
+        st_cr.process_frame(&hi_in, &mut hi_out, 256, &dsp, 1.0, 1.0);
+        let pk_hi = hi_out[200..].iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(pk_hi > 0.12 && hi_out.iter().all(|x| x.is_finite()), "Crystal did not lift 8kHz air: {pk_hi}");
+
+        // Verify Wider is 100% mono-compatible when Haas == 0
+        let mut wider_cfg = StereoConfig::default();
+        wider_cfg.wider_enabled = true;
+        wider_cfg.wider_amount = 150;
+        wider_cfg.wider_haas_ms = 0;
+        HotPluginsConfig::store_from(&wider_cfg);
+        let mut st = DspState::new();
+        let mut src = [0.0f32; 512];
+        let mut dst = [0.0f32; 512];
+        for i in 0..256 {
+            let v = 0.25 * (2.0 * PI * 900.0 * (i as f32) / SAMPLE_RATE).sin();
+            src[i * 2] = v;
+            src[i * 2 + 1] = v;
+        }
+        st.process_frame(&src, &mut dst, 256, &dsp, 1.0, 1.0);
+        let mut max_mono_err = 0.0f32;
+        let mut max_side = 0.0f32;
+        for i in 80..256 {
+            let mono_in = 0.5 * (src[i * 2] + src[i * 2 + 1]);
+            let mono_out = 0.5 * (dst[i * 2] + dst[i * 2 + 1]);
+            max_mono_err = max_mono_err.max((mono_in - mono_out).abs());
+            max_side = max_side.max((dst[i * 2] - dst[i * 2 + 1]).abs());
+        }
+        assert!(max_mono_err < 1e-4, "Wider broke mono sum: err={max_mono_err}");
+        assert!(max_side > 0.05, "Wider did not generate stereo width: side={max_side}");
+
+        // Verify Panipulator Left-channel polarity flip inverts L and preserves R
+        let mut pan_cfg = StereoConfig::default();
+        pan_cfg.panip_enabled = true;
+        pan_cfg.panip_flip_l = true;
+        HotPluginsConfig::store_from(&pan_cfg);
+        let mut st2 = DspState::new();
+        let s4 = [0.3f32, 0.4, -0.2, 0.5];
+        let mut d4 = [0.0f32; 4];
+        st2.process_frame(&s4, &mut d4, 2, &dsp, 1.0, 1.0);
+        assert!((d4[0] - (-0.3)).abs() < 1e-5 && (d4[1] - 0.4).abs() < 1e-5);
+
+        // Verify Panipulator Left Only isolates L (mutes R) and Right Only isolates R (mutes L)
+        pan_cfg.panip_flip_l = false;
+        pan_cfg.panip_mode = PanipulatorMode::Left as u8;
+        HotPluginsConfig::store_from(&pan_cfg);
+        st2.process_frame(&s4, &mut d4, 2, &dsp, 1.0, 1.0);
+        assert!((d4[0] - 0.3).abs() < 1e-5 && d4[1].abs() < 1e-6);
+
+        pan_cfg.panip_mode = PanipulatorMode::Right as u8;
+        HotPluginsConfig::store_from(&pan_cfg);
+        st2.process_frame(&s4, &mut d4, 2, &dsp, 1.0, 1.0);
+        assert!(d4[0].abs() < 1e-6 && (d4[1] - 0.4).abs() < 1e-5);
+
+        // Verify all 5 plugins + Ear Focus active simultaneously stay finite & non-silent
+        cfg.loudmic_enabled = true;
+        cfg.loud_ear_focus = true;
+        cfg.loud_ear_focus_amt = 85;
+        HotLoudMicConfig::store_from(&cfg);
+        HotPluginsConfig::store_from(&cfg);
+        let mut st3 = DspState::new();
+        st3.process_frame(&src, &mut dst, 256, &dsp, 1.0, 1.0);
+        assert!(dst.iter().all(|s| s.is_finite()));
+        assert!(dst[200..].iter().any(|s| s.abs() > 0.05));
+
+        HotLoudMicConfig::store_from(&StereoConfig::default());
+        HotPluginsConfig::store_from(&StereoConfig::default());
     }
 }

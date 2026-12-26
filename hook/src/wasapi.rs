@@ -18,6 +18,7 @@ pub struct WasapiMicInfo {
     pub bits_per_sample: u16,
 }
 
+#[allow(dead_code)]
 impl WasapiMicInfo {
     /// Returns `true` if Windows' default capture device is configured for >=2 channels at 48 kHz.
     pub fn is_stereo_48k(&self) -> bool {

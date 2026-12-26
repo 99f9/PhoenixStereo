@@ -55,7 +55,7 @@ fn main() {
     println!("cargo:rustc-link-arg=/CETCOMPAT");
     println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.5.5".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.6.0".to_string());
     let (maj, min, pat, bld) = parse_ver_quad(&pkg_ver);
     let ver_str = format!("{maj}.{min}.{pat}.{bld}");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));

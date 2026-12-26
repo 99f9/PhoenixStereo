@@ -381,8 +381,8 @@ thread_local! {
     static IN_NATIVE_STEREO_ENCODER_NEW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static IN_VOICE_OPUS_ENCODER_NEW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static IN_VOICEMSG_ENCODER_NEW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    static TLS_STEREO_SCRATCH: core::cell::RefCell<TlsStereoScratch> =
-        core::cell::RefCell::new(TlsStereoScratch::new());
+    static TLS_STEREO_SCRATCH: core::cell::RefCell<Box<TlsStereoScratch>> =
+        core::cell::RefCell::new(Box::new(TlsStereoScratch::new()));
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +436,7 @@ fn publish_hot_config(cfg: &StereoConfig) {
     GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
     dsp::HotDspConfig::store_from(cfg);
     dsp::HotLoudMicConfig::store_from(cfg);
+    dsp::HotPluginsConfig::store_from(cfg);
 }
 
 /// Reloads `phoenix_stereo.ini` only when its modification timestamp has changed on disk
@@ -492,6 +493,7 @@ pub(crate) fn get_config() -> StereoConfig {
 pub(crate) fn apply_dsp_live(cfg: &StereoConfig) {
     dsp::HotDspConfig::store_from(cfg);
     dsp::HotLoudMicConfig::store_from(cfg);
+    dsp::HotPluginsConfig::store_from(cfg);
     GAIN_MULT_BITS.store(db_to_linear(cfg.gain_db).to_bits(), Ordering::Release);
     if let Some(lock) = CONFIG_CACHE.get() {
         if let Ok(mut guard) = lock.lock() {
@@ -1759,7 +1761,7 @@ unsafe extern "C" fn detour_tap_consumer_read(
                     lb_dsp_out,
                     lb_last_gain,
                     ..
-                } = &mut *s;
+                } = &mut **s;
                 apply_isolated_stereo_dsp(&raw, lb_buf, lb_dsp_out, lb_dsp, lb_last_gain, 480, &hot);
                 // Feed live L/R peak & stereo correlation meters while running Self-Mic Test
                 let m = dsp::stereo_metrics_full(&lb_buf[..960]);
@@ -1970,7 +1972,7 @@ unsafe extern "C" fn detour_raw_opus_encode_float(
                     vm_dsp_out,
                     vm_last_gain,
                     ..
-                } = &mut *s;
+                } = &mut **s;
                 apply_isolated_stereo_dsp(
                     vm_buf,
                     &mut local_stereo,

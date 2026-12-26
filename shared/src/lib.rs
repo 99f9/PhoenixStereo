@@ -1025,10 +1025,263 @@ pub const MAX_GATE_DB: i16 = -15;
 pub const MAX_HAAS_MS: u8 = 20;
 pub const MAX_PRESENCE_DB: u8 = 12;
 pub const MAX_MID_BOOST_DB: u8 = 12;
+pub const MIN_BASIQ_DB: i8 = -12;
+pub const MAX_BASIQ_DB: i8 = 12;
+pub const MIN_LOVEND_HZ: u8 = 45;
+pub const MAX_LOVEND_HZ: u8 = 120;
+pub const MAX_LOVEND_OUT: u8 = 150;
+pub const MAX_WIDER_PCT: u8 = 200;
+pub const MAX_WIDER_HAAS_MS: u8 = 25;
+pub const MIN_PITCH_SEMI: i8 = -12;
+pub const MAX_PITCH_SEMI: i8 = 12;
+pub const MIN_PITCH_CENTS: i8 = -50;
+pub const MAX_PITCH_CENTS: i8 = 50;
+pub const MIN_CLEANGATE_THRESH_DB: i8 = -70;
+pub const MAX_CLEANGATE_THRESH_DB: i8 = -10;
+pub const MIN_CLEANGATE_RANGE_DB: i8 = -80;
+pub const MAX_CLEANGATE_RANGE_DB: i8 = 0;
+pub const MIN_CLEANGATE_REL_MS: u16 = 20;
+pub const MAX_CLEANGATE_REL_MS: u16 = 400;
+pub const MIN_CRYSTAL_KHZ: u8 = 4;
+pub const MAX_CRYSTAL_KHZ: u8 = 12;
 /// Unclamped Opus float gate-booster multiplier presets (`1x`, `2x`, `5x`, `10x`, `20x`).
 pub const GATE_BOOST_PRESETS: [u8; 5] = [1, 2, 5, 10, 20];
 /// Compact 4-button subset for Main tab (`1x`, `2x`, `5x`, `10x`).
 pub const GATE_BOOST_MAIN_PRESETS: [u8; 4] = [1, 2, 5, 10];
+
+/// Built-in native studio VST plugin replicas (zero external DLLs, lock-free real-time DSP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltInPlugin {
+    BasiQ = 0,
+    LoVend = 1,
+    Wider = 2,
+    Panipulator = 3,
+    PitchProof = 4,
+    CleanGate = 5,
+    Crystal = 6,
+}
+
+impl BuiltInPlugin {
+    pub const ALL: [Self; 7] = [
+        Self::BasiQ,
+        Self::LoVend,
+        Self::Wider,
+        Self::Panipulator,
+        Self::PitchProof,
+        Self::CleanGate,
+        Self::Crystal,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BasiQ => "BasiQ",
+            Self::LoVend => "LoVend",
+            Self::Wider => "Wider",
+            Self::Panipulator => "Panipulator",
+            Self::PitchProof => "PitchProof",
+            Self::CleanGate => "CleanGate",
+            Self::Crystal => "Crystal",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::BasiQ => "BasiQ",
+            Self::LoVend => "LoVend",
+            Self::Wider => "Wider",
+            Self::Panipulator => "Panip",
+            Self::PitchProof => "Pitch",
+            Self::CleanGate => "Gate",
+            Self::Crystal => "Crystal",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::BasiQ => "Baxandall 3-Band EQ",
+            Self::LoVend => "Sub-Bass Synth",
+            Self::Wider => "Mono-Safe + Haas",
+            Self::Panipulator => "Polarity & Pan",
+            Self::PitchProof => "Granular Pitch",
+            Self::CleanGate => "Noise Gate & Comp",
+            Self::Crystal => "DeeCrystal Exciter",
+        }
+    }
+
+    pub const fn is_enabled(self, cfg: &StereoConfig) -> bool {
+        match self {
+            Self::BasiQ => cfg.basiq_enabled,
+            Self::LoVend => cfg.lovend_enabled,
+            Self::Wider => cfg.wider_enabled,
+            Self::Panipulator => cfg.panip_enabled,
+            Self::PitchProof => cfg.pitch_enabled,
+            Self::CleanGate => cfg.cgate_enabled,
+            Self::Crystal => cfg.crystal_enabled,
+        }
+    }
+
+    pub fn set_enabled(self, cfg: &mut StereoConfig, on: bool) {
+        match self {
+            Self::BasiQ => cfg.basiq_enabled = on,
+            Self::LoVend => cfg.lovend_enabled = on,
+            Self::Wider => cfg.wider_enabled = on,
+            Self::Panipulator => cfg.panip_enabled = on,
+            Self::PitchProof => cfg.pitch_enabled = on,
+            Self::CleanGate => cfg.cgate_enabled = on,
+            Self::Crystal => cfg.crystal_enabled = on,
+        }
+    }
+}
+
+/// Routing modes for the built-in `Panipulator` stereo/polarity plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanipulatorMode {
+    Stereo = 0,
+    Mono = 1,
+    Swap = 2,
+    Left = 3,
+    Right = 4,
+    Side = 5,
+}
+
+impl PanipulatorMode {
+    pub const ALL: [Self; 6] = [
+        Self::Stereo,
+        Self::Mono,
+        Self::Swap,
+        Self::Left,
+        Self::Right,
+        Self::Side,
+    ];
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Mono,
+            2 => Self::Swap,
+            3 => Self::Left,
+            4 => Self::Right,
+            5 => Self::Side,
+            _ => Self::Stereo,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stereo => "Stereo",
+            Self::Mono => "Mono",
+            Self::Swap => "Swap L/R",
+            Self::Left => "Left Only",
+            Self::Right => "Right Only",
+            Self::Side => "Side (L-R)",
+        }
+    }
+}
+
+/// Snapshot of user settings before engaging 1-click **ULTRA LOUD** mode,
+/// allowing instant lossless restoration when toggled back off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UltraLoudSnapshot {
+    pub gain_db: i16,
+    pub hard_clip: bool,
+    pub gate_boost_x: u8,
+    pub loudmic_enabled: bool,
+    pub loud_maximizer: bool,
+    pub loud_max_amount: u8,
+    pub loud_ott: bool,
+    pub loud_ott_amount: u8,
+    pub loud_presence: bool,
+    pub loud_presence_db: u8,
+    pub loud_saturator: bool,
+    pub loud_sat_drive: u8,
+    pub loud_mid_boost: bool,
+    pub loud_mid_boost_db: u8,
+    pub loud_raw_apm: bool,
+    pub loud_ear_focus: bool,
+    pub loud_ear_focus_amt: u8,
+    pub basiq_enabled: bool,
+    pub basiq_low: i8,
+    pub basiq_mid: i8,
+    pub basiq_high: i8,
+    pub basiq_level: i8,
+    pub wider_enabled: bool,
+    pub wider_amount: u8,
+}
+
+impl UltraLoudSnapshot {
+    pub fn capture(cfg: &StereoConfig) -> Self {
+        Self {
+            gain_db: cfg.gain_db,
+            hard_clip: cfg.hard_clip,
+            gate_boost_x: cfg.gate_boost_x,
+            loudmic_enabled: cfg.loudmic_enabled,
+            loud_maximizer: cfg.loud_maximizer,
+            loud_max_amount: cfg.loud_max_amount,
+            loud_ott: cfg.loud_ott,
+            loud_ott_amount: cfg.loud_ott_amount,
+            loud_presence: cfg.loud_presence,
+            loud_presence_db: cfg.loud_presence_db,
+            loud_saturator: cfg.loud_saturator,
+            loud_sat_drive: cfg.loud_sat_drive,
+            loud_mid_boost: cfg.loud_mid_boost,
+            loud_mid_boost_db: cfg.loud_mid_boost_db,
+            loud_raw_apm: cfg.loud_raw_apm,
+            loud_ear_focus: cfg.loud_ear_focus,
+            loud_ear_focus_amt: cfg.loud_ear_focus_amt,
+            basiq_enabled: cfg.basiq_enabled,
+            basiq_low: cfg.basiq_low,
+            basiq_mid: cfg.basiq_mid,
+            basiq_high: cfg.basiq_high,
+            basiq_level: cfg.basiq_level,
+            wider_enabled: cfg.wider_enabled,
+            wider_amount: cfg.wider_amount,
+        }
+    }
+
+    pub fn restore(&self, cfg: &mut StereoConfig) {
+        cfg.gain_db = self.gain_db;
+        cfg.hard_clip = self.hard_clip;
+        cfg.gate_boost_x = self.gate_boost_x;
+        cfg.loudmic_enabled = self.loudmic_enabled;
+        cfg.loud_maximizer = self.loud_maximizer;
+        cfg.loud_max_amount = self.loud_max_amount;
+        cfg.loud_ott = self.loud_ott;
+        cfg.loud_ott_amount = self.loud_ott_amount;
+        cfg.loud_presence = self.loud_presence;
+        cfg.loud_presence_db = self.loud_presence_db;
+        cfg.loud_saturator = self.loud_saturator;
+        cfg.loud_sat_drive = self.loud_sat_drive;
+        cfg.loud_mid_boost = self.loud_mid_boost;
+        cfg.loud_mid_boost_db = self.loud_mid_boost_db;
+        cfg.loud_raw_apm = self.loud_raw_apm;
+        cfg.loud_ear_focus = self.loud_ear_focus;
+        cfg.loud_ear_focus_amt = self.loud_ear_focus_amt;
+        cfg.basiq_enabled = self.basiq_enabled;
+        cfg.basiq_low = self.basiq_low;
+        cfg.basiq_mid = self.basiq_mid;
+        cfg.basiq_high = self.basiq_high;
+        cfg.basiq_level = self.basiq_level;
+        cfg.wider_enabled = self.wider_enabled;
+        cfg.wider_amount = self.wider_amount;
+    }
+
+    /// Engages 1-click **ULTRA LOUD** overtalk preset:
+    /// Overdrive LOUD chain + 2–5 kHz Ear Focus (85%) + BasiQ LoudMid + Wider 125% + 10x Gate Boost.
+    pub fn apply_ultra_loud(cfg: &mut StereoConfig) {
+        LoudMicProfile::Overdrive.apply_to(cfg);
+        cfg.gain_db = 24;
+        cfg.hard_clip = true;
+        cfg.gate_boost_x = 10;
+        cfg.loud_ear_focus = true;
+        cfg.loud_ear_focus_amt = 85;
+        cfg.basiq_enabled = true;
+        cfg.basiq_low = -4;
+        cfg.basiq_mid = 10;
+        cfg.basiq_high = 6;
+        cfg.basiq_level = 8;
+        cfg.wider_enabled = true;
+        cfg.wider_amount = 125;
+    }
+}
 
 #[inline]
 pub fn normalize_gate_boost_x(v: u8) -> u8 {
@@ -1078,6 +1331,8 @@ impl LoudMicProfile {
                 cfg.loud_mid_boost = false;
                 cfg.loud_mid_boost_db = 3;
                 cfg.loud_raw_apm = true;
+                cfg.loud_ear_focus = false;
+                cfg.loud_ear_focus_amt = 75;
                 cfg.gate_boost_x = 1;
             }
             Self::Broadcast => {
@@ -1093,6 +1348,8 @@ impl LoudMicProfile {
                 cfg.loud_mid_boost = true;
                 cfg.loud_mid_boost_db = 2;
                 cfg.loud_raw_apm = true;
+                cfg.loud_ear_focus = false;
+                cfg.loud_ear_focus_amt = 50;
                 cfg.gate_boost_x = 1;
             }
             Self::Punch => {
@@ -1108,6 +1365,8 @@ impl LoudMicProfile {
                 cfg.loud_mid_boost = true;
                 cfg.loud_mid_boost_db = 4;
                 cfg.loud_raw_apm = true;
+                cfg.loud_ear_focus = true;
+                cfg.loud_ear_focus_amt = 60;
                 cfg.gate_boost_x = 5;
             }
             Self::Overdrive => {
@@ -1123,6 +1382,8 @@ impl LoudMicProfile {
                 cfg.loud_mid_boost = true;
                 cfg.loud_mid_boost_db = 6;
                 cfg.loud_raw_apm = true;
+                cfg.loud_ear_focus = true;
+                cfg.loud_ear_focus_amt = 85;
                 cfg.gate_boost_x = 10;
             }
         }
@@ -1147,6 +1408,8 @@ impl LoudMicProfile {
                 && probe.loud_mid_boost == cfg.loud_mid_boost
                 && probe.loud_mid_boost_db == cfg.loud_mid_boost_db
                 && probe.loud_raw_apm == cfg.loud_raw_apm
+                && probe.loud_ear_focus == cfg.loud_ear_focus
+                && probe.loud_ear_focus_amt == cfg.loud_ear_focus_amt
                 && probe.gate_boost_x == cfg.gate_boost_x
             {
                 return Some(p);
@@ -1439,6 +1702,51 @@ pub struct StereoConfig {
     pub loud_mid_boost_db: u8,
     /// Raw pre-APM bypass (restores raw capture PCM so Discord APM/AGC never ducks loudness).
     pub loud_raw_apm: bool,
+    /// Psychoacoustic 2–5 kHz overtalk ear-focus + anti-fizz filter (`220 Hz` HPF + `3.3 kHz` peak + `6.8 kHz` LPF).
+    pub loud_ear_focus: bool,
+    /// Ear-focus intensity (`0..=100%`).
+    pub loud_ear_focus_amt: u8,
+    // --- Built-In Virtual Studio Plugins (BasiQ, LoVend, Wider, Panipulator, PitchProof) ---
+    /// BasiQ: 3-Band Baxandall EQ + Output Level.
+    pub basiq_enabled: bool,
+    pub basiq_low: i8,
+    pub basiq_mid: i8,
+    pub basiq_high: i8,
+    pub basiq_level: i8,
+    /// LoVend: Sub-Bass harmonic synthesizer (`boost 0..=100%`, `freq 45..=120 Hz`, `output 0..=150%`).
+    pub lovend_enabled: bool,
+    pub lovend_boost: u8,
+    pub lovend_freq_hz: u8,
+    pub lovend_output: u8,
+    /// Wider: Infected Mushroom-style phase-safe mono-compatible stereo widener (`0..=200%`)
+    /// plus integrated Haas stereo delay (`0..=25 ms`, 0 = 100% mono-compatible).
+    pub wider_enabled: bool,
+    pub wider_amount: u8,
+    pub wider_haas_ms: u8,
+    /// Panipulator: Stereo routing (`0..=5`), L/R polarity flip, and constant-power pan (`-100..=+100`).
+    pub panip_enabled: bool,
+    pub panip_mode: u8,
+    pub panip_flip_l: bool,
+    pub panip_flip_r: bool,
+    pub panip_pan: i8,
+    /// PitchProof: Real-time granular pitch shifter & harmonizer (`-12..=+12` st, `blend 0..=100%`, `detune -50..=+50` cents).
+    pub pitch_enabled: bool,
+    pub pitch_semitones: i8,
+    pub pitch_blend: u8,
+    pub pitch_detune_cents: i8,
+    /// CleanGate: Transparent hysteresis noise gate (zero voice degradation) + soft-knee opto compressor.
+    pub cgate_enabled: bool,
+    pub cgate_thresh_db: i8,
+    pub cgate_range_db: i8,
+    pub cgate_release_ms: u16,
+    pub cgate_comp_pct: u8,
+    pub cgate_hpf: bool,
+    /// Crystal: DOTEC-AUDIO DeeCrystal-style clean high-frequency presence/air exciter with dynamic de-harsher.
+    pub crystal_enabled: bool,
+    pub crystal_amount: u8,
+    pub crystal_freq_khz: u8,
+    pub crystal_deharsh: u8,
+    pub crystal_hpf: bool,
     /// Force Constant Bitrate (`OPUS_SET_VBR = 0`).
     pub cbr: bool,
     /// Force CELT-only mode (`OPUS_SET_FORCE_MODE = 1002`).
@@ -1507,6 +1815,40 @@ impl Default for StereoConfig {
             loud_mid_boost: false,
             loud_mid_boost_db: 3,
             loud_raw_apm: true,
+            loud_ear_focus: false,
+            loud_ear_focus_amt: 75,
+            basiq_enabled: false,
+            basiq_low: 0,
+            basiq_mid: 0,
+            basiq_high: 0,
+            basiq_level: 0,
+            lovend_enabled: false,
+            lovend_boost: 55,
+            lovend_freq_hz: 75,
+            lovend_output: 100,
+            wider_enabled: false,
+            wider_amount: 100,
+            wider_haas_ms: 0,
+            panip_enabled: false,
+            panip_mode: 0,
+            panip_flip_l: false,
+            panip_flip_r: false,
+            panip_pan: 0,
+            pitch_enabled: false,
+            pitch_semitones: 0,
+            pitch_blend: 100,
+            pitch_detune_cents: 0,
+            cgate_enabled: false,
+            cgate_thresh_db: -42,
+            cgate_range_db: -60,
+            cgate_release_ms: 120,
+            cgate_comp_pct: 0,
+            cgate_hpf: true,
+            crystal_enabled: false,
+            crystal_amount: 45,
+            crystal_freq_khz: 7,
+            crystal_deharsh: 40,
+            crystal_hpf: false,
             cbr: true,
             force_celt: true,
             music_signal: true,
@@ -1562,6 +1904,40 @@ impl StereoConfig {
              loud_mid_boost={}\n\
              loud_mid_boost_db={}\n\
              loud_raw_apm={}\n\
+             loud_ear_focus={}\n\
+             loud_ear_focus_amt={}\n\
+             basiq_enabled={}\n\
+             basiq_low={}\n\
+             basiq_mid={}\n\
+             basiq_high={}\n\
+             basiq_level={}\n\
+             lovend_enabled={}\n\
+             lovend_boost={}\n\
+             lovend_freq_hz={}\n\
+             lovend_output={}\n\
+             wider_enabled={}\n\
+             wider_amount={}\n\
+             wider_haas_ms={}\n\
+             panip_enabled={}\n\
+             panip_mode={}\n\
+             panip_flip_l={}\n\
+             panip_flip_r={}\n\
+             panip_pan={}\n\
+             pitch_enabled={}\n\
+             pitch_semitones={}\n\
+             pitch_blend={}\n\
+             pitch_detune_cents={}\n\
+             cgate_enabled={}\n\
+             cgate_thresh_db={}\n\
+             cgate_range_db={}\n\
+             cgate_release_ms={}\n\
+             cgate_comp_pct={}\n\
+             cgate_hpf={}\n\
+             crystal_enabled={}\n\
+             crystal_amount={}\n\
+             crystal_freq_khz={}\n\
+             crystal_deharsh={}\n\
+             crystal_hpf={}\n\
              cbr={}\n\
              force_celt={}\n\
              music_signal={}\n\
@@ -1612,6 +1988,40 @@ impl StereoConfig {
             self.loud_mid_boost,
             self.loud_mid_boost_db.min(MAX_MID_BOOST_DB),
             self.loud_raw_apm,
+            self.loud_ear_focus,
+            self.loud_ear_focus_amt.min(100),
+            self.basiq_enabled,
+            self.basiq_low.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            self.basiq_mid.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            self.basiq_high.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            self.basiq_level.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB),
+            self.lovend_enabled,
+            self.lovend_boost.min(100),
+            self.lovend_freq_hz.clamp(MIN_LOVEND_HZ, MAX_LOVEND_HZ),
+            self.lovend_output.min(MAX_LOVEND_OUT),
+            self.wider_enabled,
+            self.wider_amount.min(MAX_WIDER_PCT),
+            self.wider_haas_ms.min(MAX_WIDER_HAAS_MS),
+            self.panip_enabled,
+            self.panip_mode.min(5),
+            self.panip_flip_l,
+            self.panip_flip_r,
+            self.panip_pan.clamp(-100, 100),
+            self.pitch_enabled,
+            self.pitch_semitones.clamp(MIN_PITCH_SEMI, MAX_PITCH_SEMI),
+            self.pitch_blend.min(100),
+            self.pitch_detune_cents.clamp(MIN_PITCH_CENTS, MAX_PITCH_CENTS),
+            self.cgate_enabled,
+            self.cgate_thresh_db.clamp(MIN_CLEANGATE_THRESH_DB, MAX_CLEANGATE_THRESH_DB),
+            self.cgate_range_db.clamp(MIN_CLEANGATE_RANGE_DB, MAX_CLEANGATE_RANGE_DB),
+            self.cgate_release_ms.clamp(MIN_CLEANGATE_REL_MS, MAX_CLEANGATE_REL_MS),
+            self.cgate_comp_pct.min(100),
+            self.cgate_hpf,
+            self.crystal_enabled,
+            self.crystal_amount.min(100),
+            self.crystal_freq_khz.clamp(MIN_CRYSTAL_KHZ, MAX_CRYSTAL_KHZ),
+            self.crystal_deharsh.min(100),
+            self.crystal_hpf,
             self.cbr,
             self.force_celt,
             self.music_signal,
@@ -1745,6 +2155,131 @@ impl StereoConfig {
                         }
                     }
                     "loud_raw_apm" => cfg.loud_raw_apm = as_bool,
+                    "loud_ear_focus" => cfg.loud_ear_focus = as_bool,
+                    "loud_ear_focus_amt" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.loud_ear_focus_amt = n.min(100);
+                        }
+                    }
+                    "basiq_enabled" => cfg.basiq_enabled = as_bool,
+                    "basiq_low" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.basiq_low = n.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB);
+                        }
+                    }
+                    "basiq_mid" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.basiq_mid = n.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB);
+                        }
+                    }
+                    "basiq_high" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.basiq_high = n.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB);
+                        }
+                    }
+                    "basiq_level" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.basiq_level = n.clamp(MIN_BASIQ_DB, MAX_BASIQ_DB);
+                        }
+                    }
+                    "lovend_enabled" => cfg.lovend_enabled = as_bool,
+                    "lovend_boost" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.lovend_boost = n.min(100);
+                        }
+                    }
+                    "lovend_freq_hz" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.lovend_freq_hz = n.clamp(MIN_LOVEND_HZ, MAX_LOVEND_HZ);
+                        }
+                    }
+                    "lovend_output" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.lovend_output = n.min(MAX_LOVEND_OUT);
+                        }
+                    }
+                    "wider_enabled" => cfg.wider_enabled = as_bool,
+                    "wider_amount" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.wider_amount = n.min(MAX_WIDER_PCT);
+                        }
+                    }
+                    "wider_haas_ms" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.wider_haas_ms = n.min(MAX_WIDER_HAAS_MS);
+                        }
+                    }
+                    "panip_enabled" => cfg.panip_enabled = as_bool,
+                    "panip_mode" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.panip_mode = n.min(5);
+                        }
+                    }
+                    "panip_flip_l" => cfg.panip_flip_l = as_bool,
+                    "panip_flip_r" => cfg.panip_flip_r = as_bool,
+                    "panip_pan" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.panip_pan = n.clamp(-100, 100);
+                        }
+                    }
+                    "pitch_enabled" => cfg.pitch_enabled = as_bool,
+                    "pitch_semitones" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.pitch_semitones = n.clamp(MIN_PITCH_SEMI, MAX_PITCH_SEMI);
+                        }
+                    }
+                    "pitch_blend" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.pitch_blend = n.min(100);
+                        }
+                    }
+                    "pitch_detune_cents" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.pitch_detune_cents = n.clamp(MIN_PITCH_CENTS, MAX_PITCH_CENTS);
+                        }
+                    }
+                    "cgate_enabled" => cfg.cgate_enabled = as_bool,
+                    "cgate_thresh_db" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.cgate_thresh_db =
+                                n.clamp(MIN_CLEANGATE_THRESH_DB, MAX_CLEANGATE_THRESH_DB);
+                        }
+                    }
+                    "cgate_range_db" => {
+                        if let Ok(n) = val.parse::<i8>() {
+                            cfg.cgate_range_db =
+                                n.clamp(MIN_CLEANGATE_RANGE_DB, MAX_CLEANGATE_RANGE_DB);
+                        }
+                    }
+                    "cgate_release_ms" => {
+                        if let Ok(n) = val.parse::<u16>() {
+                            cfg.cgate_release_ms =
+                                n.clamp(MIN_CLEANGATE_REL_MS, MAX_CLEANGATE_REL_MS);
+                        }
+                    }
+                    "cgate_comp_pct" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.cgate_comp_pct = n.min(100);
+                        }
+                    }
+                    "cgate_hpf" => cfg.cgate_hpf = as_bool,
+                    "crystal_enabled" => cfg.crystal_enabled = as_bool,
+                    "crystal_amount" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.crystal_amount = n.min(100);
+                        }
+                    }
+                    "crystal_freq_khz" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.crystal_freq_khz = n.clamp(MIN_CRYSTAL_KHZ, MAX_CRYSTAL_KHZ);
+                        }
+                    }
+                    "crystal_deharsh" => {
+                        if let Ok(n) = val.parse::<u8>() {
+                            cfg.crystal_deharsh = n.min(100);
+                        }
+                    }
+                    "crystal_hpf" => cfg.crystal_hpf = as_bool,
                     "cbr" => cfg.cbr = as_bool,
                     "force_celt" => cfg.force_celt = as_bool,
                     "music_signal" => cfg.music_signal = as_bool,
@@ -2025,6 +2560,40 @@ mod tests {
             loud_mid_boost: true,
             loud_mid_boost_db: 4,
             loud_raw_apm: true,
+            loud_ear_focus: true,
+            loud_ear_focus_amt: 85,
+            basiq_enabled: true,
+            basiq_low: -3,
+            basiq_mid: 8,
+            basiq_high: 5,
+            basiq_level: 6,
+            lovend_enabled: true,
+            lovend_boost: 70,
+            lovend_freq_hz: 85,
+            lovend_output: 115,
+            wider_enabled: true,
+            wider_amount: 140,
+            wider_haas_ms: 10,
+            panip_enabled: true,
+            panip_mode: 2,
+            panip_flip_l: true,
+            panip_flip_r: false,
+            panip_pan: -20,
+            pitch_enabled: true,
+            pitch_semitones: -4,
+            pitch_blend: 65,
+            pitch_detune_cents: 15,
+            cgate_enabled: true,
+            cgate_thresh_db: -38,
+            cgate_range_db: -50,
+            cgate_release_ms: 160,
+            cgate_comp_pct: 40,
+            cgate_hpf: true,
+            crystal_enabled: true,
+            crystal_amount: 65,
+            crystal_freq_khz: 8,
+            crystal_deharsh: 50,
+            crystal_hpf: true,
             cbr: false,
             force_celt: true,
             music_signal: false,
@@ -2061,6 +2630,15 @@ mod tests {
         assert_eq!(prof_cfg.eq_bass_db, 7);
         assert_eq!(prof_cfg.stereo_width, 145);
         assert_eq!(prof_cfg.gate_boost_x, 5);
+
+        // 1-click Ultra Loud snapshot & lossless restore
+        let snap = UltraLoudSnapshot::capture(&prof_cfg);
+        UltraLoudSnapshot::apply_ultra_loud(&mut prof_cfg);
+        assert!(prof_cfg.loudmic_enabled && prof_cfg.loud_ear_focus && prof_cfg.gate_boost_x == 10);
+        assert!(prof_cfg.basiq_enabled && prof_cfg.wider_enabled);
+        snap.restore(&mut prof_cfg);
+        assert_eq!(prof_cfg.gate_boost_x, 5);
+        assert!(!prof_cfg.basiq_enabled && !prof_cfg.wider_enabled);
     }
 
     #[test]

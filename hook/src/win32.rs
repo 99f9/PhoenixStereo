@@ -18,6 +18,7 @@ pub type HBITMAP = *mut c_void;
 pub type HBRUSH = *mut c_void;
 pub type HPEN = *mut c_void;
 pub type HFONT = *mut c_void;
+pub type HRGN = *mut c_void;
 pub type HCURSOR = *mut c_void;
 pub type HICON = *mut c_void;
 pub type HMENU = *mut c_void;
@@ -77,6 +78,11 @@ pub const SWP_SHOWWINDOW: UINT = 0x0040;
 pub const SWP_HIDEWINDOW: UINT = 0x0080;
 
 pub const LWA_ALPHA: DWORD = 0x0000_0002;
+pub const ULW_ALPHA: DWORD = 0x0000_0002;
+pub const AC_SRC_OVER: u8 = 0x00;
+pub const AC_SRC_ALPHA: u8 = 0x01;
+pub const DIB_RGB_COLORS: UINT = 0;
+pub const BI_RGB: DWORD = 0;
 
 // Messages
 pub const WM_DESTROY: UINT = 0x0002;
@@ -110,12 +116,14 @@ pub const MOD_NOREPEAT: UINT = 0x4000;
 
 // Cursors
 pub const IDC_ARROW: *const u16 = 32512usize as *const u16;
+pub const IDC_SIZENS: *const u16 = 32645usize as *const u16;
 pub const IDC_HAND: *const u16 = 32649usize as *const u16;
 pub const IDC_SIZEALL: *const u16 = 32646usize as *const u16;
 
 // GDI constants
 pub const TRANSPARENT: i32 = 1;
 pub const PS_SOLID: i32 = 0;
+pub const RGN_OR: i32 = 2;
 
 // GDI+ Flat API constants & startup input (builtin gdiplus.dll — zero external crates)
 pub type GpGraphics = *mut c_void;
@@ -200,6 +208,13 @@ unsafe extern "system" {
         startAngle: f32,
         sweepAngle: f32,
     ) -> i32;
+    pub fn GdipAddPathLine(
+        path: GpPath,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> i32;
     pub fn GdipClosePathFigure(path: GpPath) -> i32;
     pub fn GdipFillPath(graphics: GpGraphics, brush: GpBrush, path: GpPath) -> i32;
     pub fn GdipDrawPath(graphics: GpGraphics, pen: GpPen, path: GpPath) -> i32;
@@ -283,11 +298,62 @@ pub struct POINT {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct SIZE {
+    pub cx: LONG,
+    pub cy: LONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BLENDFUNCTION {
+    pub BlendOp: u8,
+    pub BlendFlags: u8,
+    pub SourceConstantAlpha: u8,
+    pub AlphaFormat: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BITMAPINFOHEADER {
+    pub biSize: DWORD,
+    pub biWidth: LONG,
+    pub biHeight: LONG,
+    pub biPlanes: WORD,
+    pub biBitCount: WORD,
+    pub biCompression: DWORD,
+    pub biSizeImage: DWORD,
+    pub biXPelsPerMeter: LONG,
+    pub biYPelsPerMeter: LONG,
+    pub biClrUsed: DWORD,
+    pub biClrImportant: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BITMAPINFO {
+    pub bmiHeader: BITMAPINFOHEADER,
+    pub bmiColors: [DWORD; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct RECT {
     pub left: LONG,
     pub top: LONG,
     pub right: LONG,
     pub bottom: LONG,
+}
+
+pub type HMONITOR = *mut c_void;
+pub const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
 }
 
 #[repr(C)]
@@ -424,10 +490,22 @@ unsafe extern "system" {
         cy: i32,
         uFlags: UINT,
     ) -> BOOL;
+    pub fn SetWindowRgn(hWnd: HWND, hRgn: HRGN, bRedraw: BOOL) -> i32;
     pub fn SetLayeredWindowAttributes(
         hwnd: HWND,
         crKey: COLORREF,
         bAlpha: u8,
+        dwFlags: DWORD,
+    ) -> BOOL;
+    pub fn UpdateLayeredWindow(
+        hWnd: HWND,
+        hdcDst: HDC,
+        pptDst: *const POINT,
+        psize: *const SIZE,
+        hdcSrc: HDC,
+        pptSrc: *const POINT,
+        crKey: COLORREF,
+        pblend: *const BLENDFUNCTION,
         dwFlags: DWORD,
     ) -> BOOL;
     pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
@@ -462,6 +540,8 @@ unsafe extern "system" {
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> HMONITOR;
+    pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
     pub fn DrawTextW(
         hdc: HDC,
         lpchText: *const u16,
@@ -476,6 +556,14 @@ unsafe extern "system" {
     pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub fn DeleteDC(hdc: HDC) -> BOOL;
     pub fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    pub fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const BITMAPINFO,
+        usage: UINT,
+        ppvBits: *mut *mut c_void,
+        hSection: HANDLE,
+        offset: DWORD,
+    ) -> HBITMAP;
     pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     pub fn BitBlt(
@@ -491,6 +579,20 @@ unsafe extern "system" {
     ) -> BOOL;
     pub fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
     pub fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HPEN;
+    pub fn CreateRoundRectRgn(
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        w: i32,
+        h: i32,
+    ) -> HRGN;
+    pub fn CombineRgn(
+        hrgnDst: HRGN,
+        hrgnSrc1: HRGN,
+        hrgnSrc2: HRGN,
+        iMode: i32,
+    ) -> i32;
     pub fn GetStockObject(i: i32) -> HGDIOBJ;
     pub fn SetDCBrushColor(hdc: HDC, color: COLORREF) -> COLORREF;
     pub fn SetDCPenColor(hdc: HDC, color: COLORREF) -> COLORREF;
